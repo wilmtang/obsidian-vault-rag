@@ -408,6 +408,41 @@ failure point. If the right chunk was absent from `query_matches`, the retrieval
 strategy needs work. If the right chunk was present but the answer ignored it,
 the prompt or model choice is the next suspect.
 
+## Retrieval Evals
+
+The repo has a tiny retrieval regression set in `evals/questions.jsonl`:
+
+```json
+{"question":"what are my notes about binary search implementation details?","expected_paths":["Algorithms.md"]}
+```
+
+Run it with:
+
+```bash
+python rag.py eval --limit 6
+```
+
+Each eval embeds the question, runs the same retrieval path as `ask`, and passes
+only if at least one expected path or chunk id appears in the top results. It
+does not call the chat model. That is deliberate: this eval answers the first
+system-design question, "did retrieval surface the evidence?" If retrieval
+fails, answer generation cannot recover reliably.
+
+The JSONL format is intentionally small:
+
+```text
+question              natural-language user question
+expected_paths        acceptable source note paths
+expected_chunk_ids    optional exact chunk ids when path-level matching is weak
+```
+
+This gives a baseline before changing chunking, embeddings, hybrid search, or
+reranking. A larger system would add more cases, track per-case latency, and
+separate "must retrieve this exact note" from "any of these notes are
+acceptable." The local version starts with the part that catches the most
+expensive mistake: changing retrieval and not noticing that known questions no
+longer find known notes.
+
 ## Config And Secrets
 
 Credentials live in the repo-local `.env` file:

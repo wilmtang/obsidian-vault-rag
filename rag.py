@@ -24,6 +24,7 @@ DEFAULT_VAULT = Path(
 ).expanduser()
 DEFAULT_DB = Path(__file__).with_name("vault-rag.sqlite3")
 DEFAULT_ENV = Path(__file__).with_name(".env")
+DEFAULT_EVALS = Path(__file__).with_name("evals") / "questions.jsonl"
 CHAT_MODEL = os.environ.get("RAG_CHAT_MODEL", "gemini-flash-3.5-high")
 EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", "text-multilingual-embedding-002")
 EMBED_BATCH = int(os.environ.get("RAG_EMBED_BATCH", "16"))
@@ -553,6 +554,42 @@ def recent_logs(db: Path, limit: int):
     ).fetchall()
 
 
+def load_eval_cases(path: Path) -> list[dict]:
+    cases = []
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        case = json.loads(line)
+        if not case.get("question") or not case.get("expected_paths"):
+            raise SystemExit(f"{path}:{line_no} needs question and expected_paths")
+        cases.append(case)
+    return cases
+
+
+def eval_hit(case: dict, matches: list[dict]) -> bool:
+    expected_paths = set(case["expected_paths"])
+    expected_chunks = set(case.get("expected_chunk_ids", []))
+    return any(
+        match["path"] in expected_paths or match["id"] in expected_chunks
+        for match in matches
+    )
+
+
+def run_eval(db: Path, path: Path, limit: int) -> bool:
+    cases = load_eval_cases(path)
+    passed = 0
+    for case in cases:
+        matches = search(db, case["question"], limit)
+        ok = eval_hit(case, matches)
+        passed += int(ok)
+        status = "PASS" if ok else "FAIL"
+        got = ", ".join(match["path"] for match in matches[:3])
+        print(f"{status}\t{case['question']}\tgot: {got}")
+    print(f"{passed}/{len(cases)} retrieval cases passed at limit={limit}")
+    return passed == len(cases)
+
+
 def selftest():
     """Minimal regression check for chunking, schema migration, and vector ranking."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -594,6 +631,8 @@ def selftest():
             0.01,
         )
         assert con.execute("SELECT COUNT(*) FROM query_matches WHERE query_id = ?", (qid,)).fetchone()[0] == 1
+        assert eval_hit({"expected_paths": ["Algorithms.md"]}, [{"path": "Algorithms.md", "id": "x"}])
+        assert not eval_hit({"expected_paths": ["Graphs.md"]}, [{"path": "Algorithms.md", "id": "x"}])
 
 
 def main():
@@ -607,6 +646,9 @@ def main():
     q.add_argument("--limit", type=int, default=6)
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
+    ev = sub.add_parser("eval")
+    ev.add_argument("--file", type=Path, default=DEFAULT_EVALS)
+    ev.add_argument("--limit", type=int, default=6)
     sub.add_parser("selftest")
     args = parser.parse_args()
 
@@ -622,6 +664,9 @@ def main():
     elif args.cmd == "logs":
         for qid, created_at, latency_ms, question in recent_logs(args.db, args.limit):
             print(f"{qid}\t{created_at}\t{latency_ms}ms\t{question}")
+    elif args.cmd == "eval":
+        if not run_eval(args.db, args.file, args.limit):
+            raise SystemExit(1)
     elif args.cmd == "selftest":
         selftest()
         print("ok")

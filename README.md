@@ -72,6 +72,7 @@ rag.py ask "question"
   -> retrieve semantic candidates from vec_chunks
   -> retrieve keyword candidates from chunk_fts
   -> merge both result sets by reciprocal-rank score
+  -> rerank the candidate pool
   -> format them as cited context
   -> POST to /chat/completions on the relay
   -> print the answer
@@ -113,6 +114,7 @@ CREATE TABLE queries (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   question TEXT NOT NULL,
   limit_n INTEGER NOT NULL,
+  candidate_n INTEGER,
   search_mode TEXT,
   chat_model TEXT NOT NULL,
   embed_model TEXT NOT NULL,
@@ -318,6 +320,7 @@ vec_chunks.embedding MATCH ? AND k = limit
 vec_chunks.rowid -> chunks.rowid
 question terms -> FTS5 MATCH query
 vector candidates + keyword candidates -> reciprocal-rank merge
+merged candidates -> local reranker -> final --limit chunks
 ```
 
 Filenames and headings are included in the document embedding input, so a
@@ -328,6 +331,16 @@ The top chunks are passed to the model. Default limit:
 ```bash
 python rag.py ask "question" --limit 6
 ```
+
+`--candidates` controls how many first-stage results the reranker may inspect:
+
+```bash
+python rag.py ask "question" --limit 6 --candidates 30
+```
+
+The distinction matters. `--candidates` is retrieval recall; `--limit` is final
+prompt budget. Raising candidates gives reranking more chances to find the right
+evidence without necessarily sending more text to the LLM.
 
 You can force one retrieval mode while debugging:
 
@@ -367,6 +380,7 @@ question
   -> vector search top candidates from vec_chunks
   -> keyword search top candidates from chunk_fts
   -> merge by reciprocal-rank score
+  -> rerank candidates using question-term evidence
   -> send final top --limit chunks to the LLM
 ```
 
@@ -379,6 +393,32 @@ This avoids a common RAG failure: an embedding model understands the concept but
 misses the one literal string the user typed. For example, `load_extension`, a
 shell command, or a pasted error message should be retrievable even if the
 embedding neighborhood is mediocre.
+
+## Reranking
+
+First-stage retrieval is optimized for recall: get plausible candidates from
+vector and keyword search. Reranking is optimized for precision: decide which
+few chunks should consume the final context window.
+
+This project uses a deterministic local reranker instead of another model call.
+For each candidate it computes:
+
+```text
+first-stage rank score
+question-term overlap in path + heading + text
+extra title/path overlap
+small boost when vector and keyword search both found the same chunk
+```
+
+That score replaces the raw first-stage score before logging and context
+packing. The original merge score is kept as `first_stage_score` in memory while
+the final `score` in `query_matches` is the rerank score.
+
+This solves a common large-scale RAG problem: the first 30 retrieved chunks may
+contain the right evidence, but the top 6 by vector distance or keyword rank are
+not always the best 6 for the actual question. A production system might replace
+this with a cross-encoder reranker. The local version keeps the same interface:
+retrieve more candidates than you send, rerank, then pack only the best context.
 
 ## Structured Lookup vs Semantic Search
 
@@ -484,10 +524,10 @@ python rag.py ask "what did I write about sqlite load_extension?"
 python rag.py logs --limit 5
 ```
 
-`queries` stores the question, answer, model names, selected `--limit`, and
-latency. `query_matches` stores one row per retrieved chunk with its rank,
-source path, line range, sqlite-vec distance, and later retrieval scores if
-hybrid search or reranking adds them.
+`queries` stores the question, answer, model names, selected `--limit`,
+`--candidates`, search mode, and latency. `query_matches` stores one row per
+retrieved chunk with its rank, source path, line range, sqlite-vec distance,
+final rerank score, and retrieval source.
 
 This solves the most common RAG debugging problem: a bad answer can come from
 retrieval, prompting, or model behavior. The log lets you check the first

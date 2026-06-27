@@ -31,6 +31,7 @@ EMBED_BATCH = int(os.environ.get("RAG_EMBED_BATCH", "16"))
 EMBED_DIMS = int(os.environ.get("RAG_EMBED_DIMS", "768"))
 MAX_CHARS = int(os.environ.get("RAG_CHUNK_CHARS", "3200"))
 OVERLAP = int(os.environ.get("RAG_CHUNK_OVERLAP", "300"))
+DEFAULT_CANDIDATES = int(os.environ.get("RAG_CANDIDATES", "30"))
 STOP_WORDS = {
     "a",
     "an",
@@ -103,6 +104,7 @@ def connect(db: Path) -> sqlite3.Connection:
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           question TEXT NOT NULL,
           limit_n INTEGER NOT NULL,
+          candidate_n INTEGER,
           search_mode TEXT,
           chat_model TEXT NOT NULL,
           embed_model TEXT NOT NULL,
@@ -140,6 +142,8 @@ def connect(db: Path) -> sqlite3.Connection:
         """
     )
     query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
+    if "candidate_n" not in query_cols:
+        con.execute("ALTER TABLE queries ADD COLUMN candidate_n INTEGER")
     if "search_mode" not in query_cols:
         con.execute("ALTER TABLE queries ADD COLUMN search_mode TEXT")
     return con
@@ -267,10 +271,11 @@ def search(
     limit: int = 6,
     filters: dict | None = None,
     mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
 ):
     """Return the top sqlite-vec matches for a question."""
     con = connect(db)
-    return search_con(con, question, limit, filters, mode)
+    return search_con(con, question, limit, filters, mode, candidates)
 
 
 def search_con(
@@ -279,29 +284,33 @@ def search_con(
     limit: int = 6,
     filters: dict | None = None,
     mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
 ):
     """Return retrieval matches using an existing connection."""
     qvec = embed_texts([question])[0]
+    candidate_limit = max(limit, candidates)
     if mode == "vector":
-        return vec_search(con, qvec, limit, filters)
+        matches = vec_search(con, qvec, candidate_limit, filters)
+        return rerank_matches(question, matches, limit)
     if mode == "keyword":
-        return fts_search(con, question, limit, filters)
+        matches = fts_search(con, question, candidate_limit, filters)
+        return rerank_matches(question, matches, limit)
     if mode != "hybrid":
         raise SystemExit(f"Unknown search mode: {mode}")
-    return hybrid_search(con, question, qvec, limit, filters)
+    matches = hybrid_search(con, question, qvec, candidate_limit, filters)
+    return rerank_matches(question, matches, limit)
 
 
 def hybrid_search(
     con: sqlite3.Connection,
     question: str,
     qvec: list[float],
-    limit: int,
+    candidate_limit: int,
     filters: dict | None = None,
 ):
-    candidate_limit = max(limit * 5, 30)
     vector = vec_search(con, qvec, candidate_limit, filters)
     keyword = fts_search(con, question, candidate_limit, filters)
-    return merge_matches(vector, keyword, limit)
+    return merge_matches(vector, keyword, candidate_limit)
 
 
 def vec_search(
@@ -510,6 +519,26 @@ def merge_matches(vector: list[dict], keyword: list[dict], limit: int) -> list[d
             if source == "vector":
                 existing["distance"] = match.get("distance")
     return sorted(merged.values(), key=lambda match: match["score"], reverse=True)[:limit]
+
+
+def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]:
+    terms = set(keyword_terms(question))
+    if not terms:
+        return matches[:limit]
+    reranked = []
+    for rank, match in enumerate(matches, 1):
+        haystack = " ".join(
+            [match.get("path", ""), match.get("heading", ""), match.get("text", "")]
+        ).lower()
+        title = " ".join([match.get("path", ""), match.get("heading", "")]).lower()
+        overlap = sum(1 for term in terms if term in haystack) / len(terms)
+        title_overlap = sum(1 for term in terms if term in title) / len(terms)
+        source_agreement = 0.1 if "+" in match.get("source", "") else 0.0
+        first_stage = 1 / (60 + rank)
+        match = {**match, "first_stage_score": match.get("score")}
+        match["score"] = first_stage + overlap + (0.25 * title_overlap) + source_agreement
+        reranked.append(match)
+    return sorted(reranked, key=lambda match: match["score"], reverse=True)[:limit]
 
 
 def rank_by_embedding(qvec: list[float], docs: list[dict], limit: int):
@@ -762,14 +791,24 @@ def ask(
     limit: int,
     filters: dict | None = None,
     mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
 ) -> str:
     started = time.monotonic()
     con = connect(db)
-    matches = search_con(con, question, limit, filters, mode)
+    matches = search_con(con, question, limit, filters, mode, candidates)
     if not matches:
         raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
     answer = chat(question, matches)
-    log_query(con, question, limit, mode, matches, answer, time.monotonic() - started)
+    log_query(
+        con,
+        question,
+        limit,
+        candidates,
+        mode,
+        matches,
+        answer,
+        time.monotonic() - started,
+    )
     return answer
 
 
@@ -777,6 +816,7 @@ def log_query(
     con: sqlite3.Connection,
     question: str,
     limit: int,
+    candidates: int,
     mode: str,
     matches: list[dict],
     answer: str,
@@ -786,10 +826,20 @@ def log_query(
     cur = con.execute(
         """
         INSERT INTO queries
-          (question, limit_n, search_mode, chat_model, embed_model, answer, latency_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+          (question, limit_n, candidate_n, search_mode, chat_model, embed_model,
+           answer, latency_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (question, limit, mode, CHAT_MODEL, EMBED_MODEL, answer, round(elapsed_s * 1000)),
+        (
+            question,
+            limit,
+            candidates,
+            mode,
+            CHAT_MODEL,
+            EMBED_MODEL,
+            answer,
+            round(elapsed_s * 1000),
+        ),
     )
     query_id = cur.lastrowid
     for rank, match in enumerate(matches, 1):
@@ -852,17 +902,26 @@ def eval_hit(case: dict, matches: list[dict]) -> bool:
     )
 
 
-def run_eval(db: Path, path: Path, limit: int, mode: str = "hybrid") -> bool:
+def run_eval(
+    db: Path,
+    path: Path,
+    limit: int,
+    mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
+) -> bool:
     cases = load_eval_cases(path)
     passed = 0
     for case in cases:
-        matches = search(db, case["question"], limit, mode=mode)
+        matches = search(db, case["question"], limit, mode=mode, candidates=candidates)
         ok = eval_hit(case, matches)
         passed += int(ok)
         status = "PASS" if ok else "FAIL"
         got = ", ".join(match["path"] for match in matches[:3])
         print(f"{status}\t{case['question']}\tgot: {got}")
-    print(f"{passed}/{len(cases)} retrieval cases passed at limit={limit} mode={mode}")
+    print(
+        f"{passed}/{len(cases)} retrieval cases passed "
+        f"at limit={limit} candidates={candidates} mode={mode}"
+    )
     return passed == len(cases)
 
 
@@ -912,6 +971,14 @@ def selftest():
             [{"id": "a", "path": "A.md", "score": 0.0, "source": "keyword"}],
             1,
         )[0]["source"] == "vector+keyword"
+        assert rerank_matches(
+            "binary search",
+            [
+                {"id": "a", "path": "A.md", "heading": "", "text": "Graph traversal"},
+                {"id": "b", "path": "B.md", "heading": "", "text": "Binary search"},
+            ],
+            1,
+        )[0]["id"] == "b"
         docs = [
             {"path": "Search.md", "embedding": [1.0, 0.0]},
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},
@@ -932,6 +999,7 @@ def selftest():
         qid = log_query(
             con,
             "binary search?",
+            1,
             1,
             "vector",
             [
@@ -961,6 +1029,7 @@ def main():
     q = sub.add_parser("ask")
     q.add_argument("question", nargs="+")
     q.add_argument("--limit", type=int, default=6)
+    q.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
     q.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
     q.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
     q.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
@@ -970,6 +1039,7 @@ def main():
     ev = sub.add_parser("eval")
     ev.add_argument("--file", type=Path, default=DEFAULT_EVALS)
     ev.add_argument("--limit", type=int, default=6)
+    ev.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
     ev.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     sub.add_parser("selftest")
     args = parser.parse_args()
@@ -982,12 +1052,21 @@ def main():
             f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
         )
     elif args.cmd == "ask":
-        print(ask(args.db, " ".join(args.question), args.limit, cli_filters(args), args.search))
+        print(
+            ask(
+                args.db,
+                " ".join(args.question),
+                args.limit,
+                cli_filters(args),
+                args.search,
+                args.candidates,
+            )
+        )
     elif args.cmd == "logs":
         for qid, created_at, latency_ms, mode, question in recent_logs(args.db, args.limit):
             print(f"{qid}\t{created_at}\t{latency_ms}ms\t{mode}\t{question}")
     elif args.cmd == "eval":
-        if not run_eval(args.db, args.file, args.limit, args.search):
+        if not run_eval(args.db, args.file, args.limit, args.search, args.candidates):
             raise SystemExit(1)
     elif args.cmd == "selftest":
         selftest()

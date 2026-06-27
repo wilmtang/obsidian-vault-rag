@@ -84,7 +84,7 @@ changes are the wrong fix.
 
 ## Data Model
 
-SQLite has two tables:
+SQLite has four ordinary tables:
 
 ```sql
 CREATE TABLE files (
@@ -101,6 +101,31 @@ CREATE TABLE chunks (
   text TEXT NOT NULL,
   embedding TEXT,
   embedding_model TEXT
+);
+
+CREATE TABLE queries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  question TEXT NOT NULL,
+  limit_n INTEGER NOT NULL,
+  chat_model TEXT NOT NULL,
+  embed_model TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  latency_ms INTEGER NOT NULL
+);
+
+CREATE TABLE query_matches (
+  query_id INTEGER NOT NULL,
+  rank INTEGER NOT NULL,
+  chunk_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  heading TEXT,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  distance REAL,
+  score REAL,
+  source TEXT,
+  PRIMARY KEY (query_id, rank)
 );
 ```
 
@@ -157,6 +182,12 @@ Keeping JSON vectors in `chunks` looks redundant, but it is deliberate. The JSON
 column is the durable, easy-to-inspect source; `vec_chunks` is the query index.
 If the sqlite-vec table is missing or stale, `python rag.py index` can rebuild
 it without calling the embedding API again.
+
+`queries` and `query_matches` are the debugging trail. Each answered question
+records the user question, models, limit, latency, final answer, and the ranked
+chunks that were sent as context. This is intentionally stored in the same
+SQLite file as the index: one artifact is easier to inspect than a database plus
+loose log files.
 
 ## Indexing
 
@@ -356,6 +387,26 @@ Cite sources like [1].
 That instruction does not make hallucination impossible. It just makes the
 failure mode visible: if retrieval picked bad chunks, the answer should either
 cite irrelevant context or say there is not enough context.
+
+## Query Logging
+
+Every successful `ask` call writes a trace into SQLite:
+
+```bash
+python rag.py ask "what did I write about sqlite load_extension?"
+python rag.py logs --limit 5
+```
+
+`queries` stores the question, answer, model names, selected `--limit`, and
+latency. `query_matches` stores one row per retrieved chunk with its rank,
+source path, line range, sqlite-vec distance, and later retrieval scores if
+hybrid search or reranking adds them.
+
+This solves the most common RAG debugging problem: a bad answer can come from
+retrieval, prompting, or model behavior. The log lets you check the first
+failure point. If the right chunk was absent from `query_matches`, the retrieval
+strategy needs work. If the right chunk was present but the answer ignored it,
+the prompt or model choice is the next suspect.
 
 ## Config And Secrets
 

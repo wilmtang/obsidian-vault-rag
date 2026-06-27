@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -65,6 +66,38 @@ def connect(db: Path) -> sqlite3.Connection:
         con.execute("ALTER TABLE chunks ADD COLUMN embedding TEXT")
     if "embedding_model" not in cols:
         con.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS queries (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          question TEXT NOT NULL,
+          limit_n INTEGER NOT NULL,
+          chat_model TEXT NOT NULL,
+          embed_model TEXT NOT NULL,
+          answer TEXT NOT NULL,
+          latency_ms INTEGER NOT NULL
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS query_matches (
+          query_id INTEGER NOT NULL,
+          rank INTEGER NOT NULL,
+          chunk_id TEXT NOT NULL,
+          path TEXT NOT NULL,
+          heading TEXT,
+          start_line INTEGER NOT NULL,
+          end_line INTEGER NOT NULL,
+          distance REAL,
+          score REAL,
+          source TEXT,
+          PRIMARY KEY (query_id, rank),
+          FOREIGN KEY (query_id) REFERENCES queries(id)
+        )
+        """
+    )
     return con
 
 
@@ -177,6 +210,11 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
 def search(db: Path, question: str, limit: int = 6):
     """Return the top sqlite-vec matches for a question."""
     con = connect(db)
+    return search_con(con, question, limit)
+
+
+def search_con(con: sqlite3.Connection, question: str, limit: int = 6):
+    """Return retrieval matches using an existing connection."""
     qvec = embed_texts([question])[0]
     return vec_search(con, qvec, limit)
 
@@ -449,10 +487,70 @@ def chat(question: str, matches: list[dict]) -> str:
 
 
 def ask(db: Path, question: str, limit: int) -> str:
-    matches = search(db, question, limit)
+    started = time.monotonic()
+    con = connect(db)
+    matches = search_con(con, question, limit)
     if not matches:
         raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
-    return chat(question, matches)
+    answer = chat(question, matches)
+    log_query(con, question, limit, matches, answer, time.monotonic() - started)
+    return answer
+
+
+def log_query(
+    con: sqlite3.Connection,
+    question: str,
+    limit: int,
+    matches: list[dict],
+    answer: str,
+    elapsed_s: float,
+) -> int:
+    """Store one query trace in SQLite so bad answers can be debugged later."""
+    cur = con.execute(
+        """
+        INSERT INTO queries
+          (question, limit_n, chat_model, embed_model, answer, latency_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (question, limit, CHAT_MODEL, EMBED_MODEL, answer, round(elapsed_s * 1000)),
+    )
+    query_id = cur.lastrowid
+    for rank, match in enumerate(matches, 1):
+        con.execute(
+            """
+            INSERT INTO query_matches
+              (query_id, rank, chunk_id, path, heading, start_line, end_line,
+               distance, score, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                query_id,
+                rank,
+                match["id"],
+                match["path"],
+                match.get("heading", ""),
+                match["start_line"],
+                match["end_line"],
+                match.get("distance"),
+                match.get("score"),
+                match.get("source"),
+            ),
+        )
+    con.commit()
+    return query_id
+
+
+def recent_logs(db: Path, limit: int):
+    con = connect(db)
+    return con.execute(
+        """
+        SELECT id, created_at, latency_ms, question
+        FROM queries
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
 
 
 def selftest():
@@ -468,6 +566,8 @@ def selftest():
         con = connect(db)
         cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
         assert {"embedding", "embedding_model"} <= cols
+        query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
+        assert {"question", "answer", "latency_ms"} <= query_cols
         chunks = list(markdown_chunks(note, "Algorithms.md"))
         assert chunks[0]["heading"] == "Search"
         assert "halves" in chunks[0]["text"]
@@ -476,6 +576,24 @@ def selftest():
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},
         ]
         assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
+        qid = log_query(
+            con,
+            "binary search?",
+            1,
+            [
+                {
+                    "id": "Algorithms.md:1",
+                    "path": "Algorithms.md",
+                    "heading": "Search",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "distance": 0.1,
+                }
+            ],
+            "Binary search halves a sorted list.",
+            0.01,
+        )
+        assert con.execute("SELECT COUNT(*) FROM query_matches WHERE query_id = ?", (qid,)).fetchone()[0] == 1
 
 
 def main():
@@ -487,6 +605,8 @@ def main():
     q = sub.add_parser("ask")
     q.add_argument("question", nargs="+")
     q.add_argument("--limit", type=int, default=6)
+    logs = sub.add_parser("logs")
+    logs.add_argument("--limit", type=int, default=20)
     sub.add_parser("selftest")
     args = parser.parse_args()
 
@@ -499,6 +619,9 @@ def main():
         )
     elif args.cmd == "ask":
         print(ask(args.db, " ".join(args.question), args.limit))
+    elif args.cmd == "logs":
+        for qid, created_at, latency_ms, question in recent_logs(args.db, args.limit):
+            print(f"{qid}\t{created_at}\t{latency_ms}ms\t{question}")
     elif args.cmd == "selftest":
         selftest()
         print("ok")

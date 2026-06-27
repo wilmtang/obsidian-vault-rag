@@ -20,9 +20,8 @@ Markdown notes -> SQLite chunks + embeddings -> vector retrieval -> Gemini Verte
 This is intentionally boring. There is one Python file, one SQLite database, no
 framework, and no separate vector database.
 
-The one non-stdlib dependency is `sqlite-vec`. On this Mac, the default
-`python3` build cannot load SQLite extensions, so the project uses a local venv
-created from Homebrew Python.
+The one non-stdlib dependency is `sqlite-vec`. The repo venv is created from
+Homebrew Python because its `sqlite3` module exposes SQLite extension loading.
 
 ## What This Does
 
@@ -623,7 +622,7 @@ The RAG repo does not read credentials from `~/Dev/gemini-vertex-relay`.
 On this machine:
 
 ```text
-default python3: cannot load SQLite extensions
+default python3: Homebrew python@3.14
 Homebrew python@3.14: can load SQLite extensions
 ```
 

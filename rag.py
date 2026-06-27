@@ -57,16 +57,26 @@ def connect(db: Path) -> sqlite3.Connection:
           start_line INTEGER NOT NULL,
           end_line INTEGER NOT NULL,
           text TEXT NOT NULL,
+          folder TEXT,
+          filename TEXT,
+          tags TEXT,
+          modified_at INTEGER,
           embedding TEXT,
           embedding_model TEXT
         )
         """
     )
     cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
-    if "embedding" not in cols:
-        con.execute("ALTER TABLE chunks ADD COLUMN embedding TEXT")
-    if "embedding_model" not in cols:
-        con.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT")
+    for name, ddl in {
+        "folder": "ALTER TABLE chunks ADD COLUMN folder TEXT",
+        "filename": "ALTER TABLE chunks ADD COLUMN filename TEXT",
+        "tags": "ALTER TABLE chunks ADD COLUMN tags TEXT",
+        "modified_at": "ALTER TABLE chunks ADD COLUMN modified_at INTEGER",
+        "embedding": "ALTER TABLE chunks ADD COLUMN embedding TEXT",
+        "embedding_model": "ALTER TABLE chunks ADD COLUMN embedding_model TEXT",
+    }.items():
+        if name not in cols:
+            con.execute(ddl)
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS queries (
@@ -172,14 +182,18 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
         if old and old[0] == h:
             continue
 
+        meta = chunk_metadata(rel, text, path.stat().st_mtime)
         # Delete and reinsert per file. That is simpler than diffing chunks and
         # cheap for this vault size.
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         for chunk in markdown_chunks(path, rel):
+            tags = encode_tags(extract_tags("\n".join([chunk["heading"], chunk["text"]])))
             con.execute(
                 """
-                INSERT INTO chunks (id, path, heading, start_line, end_line, text)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chunks
+                  (id, path, heading, start_line, end_line, text,
+                   folder, filename, tags, modified_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chunk["id"],
@@ -188,6 +202,10 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
                     chunk["start_line"],
                     chunk["end_line"],
                     chunk["text"],
+                    meta["folder"],
+                    meta["filename"],
+                    tags,
+                    meta["modified_at"],
                 ),
             )
         con.execute(
@@ -202,42 +220,57 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         con.execute("DELETE FROM files WHERE path = ?", (rel,))
 
+    backfill_chunk_metadata(con, vault)
     embedded = embed_pending_chunks(con)
     vec_rows = rebuild_vec_index(con)
     con.commit()
     return changed, embedded, vec_rows
 
 
-def search(db: Path, question: str, limit: int = 6):
+def search(db: Path, question: str, limit: int = 6, filters: dict | None = None):
     """Return the top sqlite-vec matches for a question."""
     con = connect(db)
-    return search_con(con, question, limit)
+    return search_con(con, question, limit, filters)
 
 
-def search_con(con: sqlite3.Connection, question: str, limit: int = 6):
+def search_con(
+    con: sqlite3.Connection,
+    question: str,
+    limit: int = 6,
+    filters: dict | None = None,
+):
     """Return retrieval matches using an existing connection."""
     qvec = embed_texts([question])[0]
-    return vec_search(con, qvec, limit)
+    return vec_search(con, qvec, limit, filters)
 
 
-def vec_search(con: sqlite3.Connection, qvec: list[float], limit: int = 6):
+def vec_search(
+    con: sqlite3.Connection,
+    qvec: list[float],
+    limit: int = 6,
+    filters: dict | None = None,
+):
     """Query the sqlite-vec virtual table and join back to chunk metadata."""
     sqlite_vec = ensure_vec(con)
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     vec_total = con.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0]
     if total and vec_total != total:
         raise SystemExit("sqlite-vec index is stale. Run `python rag.py index` first.")
+    # ponytail: filtered searches overfetch then trim; pushdown can wait until
+    # this vault is large enough for filtered recall to be a measured problem.
+    candidate_limit = total if has_filters(filters) and total else limit
     rows = con.execute(
         """
-        SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text, v.distance
+        SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text,
+               c.folder, c.filename, c.tags, c.modified_at, v.distance
         FROM vec_chunks v
         JOIN chunks c ON c.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ?
         ORDER BY v.distance
         """,
-        (sqlite_vec.serialize_float32(qvec), limit),
+        (sqlite_vec.serialize_float32(qvec), candidate_limit),
     ).fetchall()
-    return [
+    matches = [
         {
             "id": row[0],
             "path": row[1],
@@ -245,10 +278,90 @@ def vec_search(con: sqlite3.Connection, qvec: list[float], limit: int = 6):
             "start_line": row[3],
             "end_line": row[4],
             "text": row[5],
-            "distance": row[6],
+            "folder": row[6] or "",
+            "filename": row[7] or "",
+            "tags": decode_tags(row[8]),
+            "modified_at": row[9],
+            "distance": row[10],
         }
         for row in rows
     ]
+    if has_filters(filters):
+        matches = [match for match in matches if metadata_matches(match, filters)]
+    return matches[:limit]
+
+
+def has_filters(filters: dict | None) -> bool:
+    return bool(filters and any(filters.values()))
+
+
+def like(value: str, pattern: str) -> bool:
+    regex = []
+    for char in pattern:
+        if char == "%":
+            regex.append(".*")
+        elif char == "_":
+            regex.append(".")
+        else:
+            regex.append(re.escape(char))
+    return re.fullmatch("".join(regex), value) is not None
+
+
+def metadata_matches(match: dict, filters: dict | None) -> bool:
+    if not filters:
+        return True
+    if filters.get("path") and not like(match["path"], filters["path"]):
+        return False
+    if filters.get("folder") and match["folder"] != filters["folder"].rstrip("/"):
+        return False
+    wanted_tags = {tag.lstrip("#") for tag in filters.get("tags", [])}
+    return not wanted_tags or bool(wanted_tags & set(match["tags"]))
+
+
+def extract_tags(text: str) -> list[str]:
+    return sorted(set(re.findall(r"(?<![\w`])#([A-Za-z][A-Za-z0-9_/-]*)", text)))
+
+
+def encode_tags(tags: list[str]) -> str:
+    return json.dumps(tags, separators=(",", ":"))
+
+
+def decode_tags(raw: str | None) -> list[str]:
+    return json.loads(raw) if raw else []
+
+
+def chunk_metadata(rel: str, text: str, mtime: float) -> dict:
+    folder, _, filename = rel.rpartition("/")
+    return {
+        "folder": folder,
+        "filename": filename or rel,
+        "tags": encode_tags(extract_tags(text)),
+        "modified_at": int(mtime),
+    }
+
+
+def backfill_chunk_metadata(con: sqlite3.Connection, vault: Path) -> int:
+    rows = con.execute(
+        """
+        SELECT rowid, path, heading, text
+        FROM chunks
+        WHERE folder IS NULL OR filename IS NULL OR tags IS NULL OR modified_at IS NULL
+        """
+    ).fetchall()
+    for rowid, rel, heading, text in rows:
+        path = vault / rel
+        mtime = path.stat().st_mtime if path.exists() else 0
+        meta = chunk_metadata(rel, text, mtime)
+        tags = encode_tags(extract_tags("\n".join([heading or "", text])))
+        con.execute(
+            """
+            UPDATE chunks
+            SET folder = ?, filename = ?, tags = ?, modified_at = ?
+            WHERE rowid = ?
+            """,
+            (meta["folder"], meta["filename"], tags, meta["modified_at"], rowid),
+        )
+    return len(rows)
 
 
 def rank_by_embedding(qvec: list[float], docs: list[dict], limit: int):
@@ -487,10 +600,18 @@ def chat(question: str, matches: list[dict]) -> str:
     return data["choices"][0]["message"]["content"]
 
 
-def ask(db: Path, question: str, limit: int) -> str:
+def cli_filters(args) -> dict:
+    return {
+        "path": getattr(args, "path", None),
+        "folder": getattr(args, "folder", None),
+        "tags": getattr(args, "tag", None) or [],
+    }
+
+
+def ask(db: Path, question: str, limit: int, filters: dict | None = None) -> str:
     started = time.monotonic()
     con = connect(db)
-    matches = search_con(con, question, limit)
+    matches = search_con(con, question, limit, filters)
     if not matches:
         raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
     answer = chat(question, matches)
@@ -613,6 +734,18 @@ def selftest():
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},
         ]
         assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
+        assert extract_tags("# Search\nUse #algorithm and #cs/search") == [
+            "algorithm",
+            "cs/search",
+        ]
+        assert metadata_matches(
+            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
+            {"path": "Tricks/%", "folder": "Tricks", "tags": ["shell"]},
+        )
+        assert not metadata_matches(
+            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
+            {"tags": ["python"]},
+        )
         qid = log_query(
             con,
             "binary search?",
@@ -644,6 +777,9 @@ def main():
     q = sub.add_parser("ask")
     q.add_argument("question", nargs="+")
     q.add_argument("--limit", type=int, default=6)
+    q.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
+    q.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
+    q.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
     ev = sub.add_parser("eval")
@@ -660,7 +796,7 @@ def main():
             f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
         )
     elif args.cmd == "ask":
-        print(ask(args.db, " ".join(args.question), args.limit))
+        print(ask(args.db, " ".join(args.question), args.limit, cli_filters(args)))
     elif args.cmd == "logs":
         for qid, created_at, latency_ms, question in recent_logs(args.db, args.limit):
             print(f"{qid}\t{created_at}\t{latency_ms}ms\t{question}")

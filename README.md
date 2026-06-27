@@ -99,6 +99,10 @@ CREATE TABLE chunks (
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
   text TEXT NOT NULL,
+  folder TEXT,
+  filename TEXT,
+  tags TEXT,
+  modified_at INTEGER,
   embedding TEXT,
   embedding_model TEXT
 );
@@ -149,6 +153,10 @@ heading:    1008. Construct Binary Search Tree from Preorder Traversal
 start_line: 1234
 end_line:   1288
 text:       ...
+folder:     Leetcode
+filename:   coding-problems.md
+tags:       ["algorithm", "binary-search"]
+modified_at: 1770000000
 embedding:  [0.0123, -0.0456, ...]
 ```
 
@@ -188,6 +196,11 @@ records the user question, models, limit, latency, final answer, and the ranked
 chunks that were sent as context. This is intentionally stored in the same
 SQLite file as the index: one artifact is easier to inspect than a database plus
 loose log files.
+
+`folder`, `filename`, `tags`, and `modified_at` are structured metadata. They
+support exact narrowing before the answer is generated. The vector embedding can
+decide that two chunks have similar meaning; metadata decides whether a chunk is
+from the requested folder, path pattern, or tag.
 
 ## Indexing
 
@@ -343,6 +356,7 @@ The code uses structured lookup for:
 2. Replacing chunks for one changed file.
 3. Removing deleted files from the index.
 4. Producing citations with path and line range.
+5. Filtering retrieval by path, folder, and Obsidian-style tags.
 
 Semantic search here means:
 
@@ -354,6 +368,29 @@ nearest vectors -> retrieved chunks
 
 That is now implemented with the relay model
 `text-multilingual-embedding-002`.
+
+## Metadata Filters
+
+Use filters when you know the scope:
+
+```bash
+python rag.py ask "how do I reload zsh config?" --folder "Tricks"
+python rag.py ask "binary search details" --path "Algorithm%"
+python rag.py ask "project ideas" --tag project
+```
+
+`--path` uses SQL `LIKE`-style wildcards: `%` means any characters and `_` means
+one character. `--folder` is an exact relative folder match, such as `Tricks`.
+`--tag` can be repeated and may be written with or without `#`.
+
+The implementation is deliberately simple. For filtered searches, sqlite-vec
+returns the full local corpus ranked by vector distance, then Python applies the
+metadata filters and keeps the requested `--limit`. This avoids a subtle recall
+bug where a filtered result could be outside an arbitrary overfetch window. The
+tradeoff is that filtered searches rank the whole vector table first. With about
+two thousand chunks, that is the correct tradeoff; if the corpus grows by orders
+of magnitude, the next step would be a vector store or sqlite-vec pattern that
+supports efficient prefiltered search.
 
 ## Generation
 

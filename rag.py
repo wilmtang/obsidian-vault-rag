@@ -31,6 +31,25 @@ EMBED_BATCH = int(os.environ.get("RAG_EMBED_BATCH", "16"))
 EMBED_DIMS = int(os.environ.get("RAG_EMBED_DIMS", "768"))
 MAX_CHARS = int(os.environ.get("RAG_CHUNK_CHARS", "3200"))
 OVERLAP = int(os.environ.get("RAG_CHUNK_OVERLAP", "300"))
+STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "did",
+    "do",
+    "for",
+    "how",
+    "i",
+    "is",
+    "my",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "what",
+}
 
 
 def sha256(text: str) -> str:
@@ -84,6 +103,7 @@ def connect(db: Path) -> sqlite3.Connection:
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           question TEXT NOT NULL,
           limit_n INTEGER NOT NULL,
+          search_mode TEXT,
           chat_model TEXT NOT NULL,
           embed_model TEXT NOT NULL,
           answer TEXT NOT NULL,
@@ -109,6 +129,19 @@ def connect(db: Path) -> sqlite3.Connection:
         )
         """
     )
+    con.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
+          id UNINDEXED,
+          path,
+          heading,
+          text
+        )
+        """
+    )
+    query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
+    if "search_mode" not in query_cols:
+        con.execute("ALTER TABLE queries ADD COLUMN search_mode TEXT")
     return con
 
 
@@ -221,16 +254,23 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
         con.execute("DELETE FROM files WHERE path = ?", (rel,))
 
     backfill_chunk_metadata(con, vault)
+    rebuild_fts(con)
     embedded = embed_pending_chunks(con)
     vec_rows = rebuild_vec_index(con)
     con.commit()
     return changed, embedded, vec_rows
 
 
-def search(db: Path, question: str, limit: int = 6, filters: dict | None = None):
+def search(
+    db: Path,
+    question: str,
+    limit: int = 6,
+    filters: dict | None = None,
+    mode: str = "hybrid",
+):
     """Return the top sqlite-vec matches for a question."""
     con = connect(db)
-    return search_con(con, question, limit, filters)
+    return search_con(con, question, limit, filters, mode)
 
 
 def search_con(
@@ -238,10 +278,30 @@ def search_con(
     question: str,
     limit: int = 6,
     filters: dict | None = None,
+    mode: str = "hybrid",
 ):
     """Return retrieval matches using an existing connection."""
     qvec = embed_texts([question])[0]
-    return vec_search(con, qvec, limit, filters)
+    if mode == "vector":
+        return vec_search(con, qvec, limit, filters)
+    if mode == "keyword":
+        return fts_search(con, question, limit, filters)
+    if mode != "hybrid":
+        raise SystemExit(f"Unknown search mode: {mode}")
+    return hybrid_search(con, question, qvec, limit, filters)
+
+
+def hybrid_search(
+    con: sqlite3.Connection,
+    question: str,
+    qvec: list[float],
+    limit: int,
+    filters: dict | None = None,
+):
+    candidate_limit = max(limit * 5, 30)
+    vector = vec_search(con, qvec, candidate_limit, filters)
+    keyword = fts_search(con, question, candidate_limit, filters)
+    return merge_matches(vector, keyword, limit)
 
 
 def vec_search(
@@ -283,6 +343,7 @@ def vec_search(
             "tags": decode_tags(row[8]),
             "modified_at": row[9],
             "distance": row[10],
+            "source": "vector",
         }
         for row in rows
     ]
@@ -362,6 +423,93 @@ def backfill_chunk_metadata(con: sqlite3.Connection, vault: Path) -> int:
             (meta["folder"], meta["filename"], tags, meta["modified_at"], rowid),
         )
     return len(rows)
+
+
+def rebuild_fts(con: sqlite3.Connection) -> int:
+    con.execute("DELETE FROM chunk_fts")
+    rows = con.execute("SELECT id, path, heading, text FROM chunks ORDER BY rowid").fetchall()
+    for row in rows:
+        con.execute(
+            "INSERT INTO chunk_fts (id, path, heading, text) VALUES (?, ?, ?, ?)",
+            row,
+        )
+    return len(rows)
+
+
+def keyword_terms(text: str) -> list[str]:
+    return [
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9_/-]+", text)
+        if len(term) > 1 and term.lower() not in STOP_WORDS
+    ]
+
+
+def fts_query(text: str) -> str:
+    terms = keyword_terms(text)
+    return " OR ".join(f'"{term}"' for term in terms)
+
+
+def fts_search(
+    con: sqlite3.Connection,
+    question: str,
+    limit: int,
+    filters: dict | None = None,
+):
+    query = fts_query(question)
+    if not query:
+        return []
+    total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    candidate_limit = total if has_filters(filters) and total else limit
+    rows = con.execute(
+        """
+        WITH hits AS (
+          SELECT id, bm25(chunk_fts) AS bm25_score
+          FROM chunk_fts
+          WHERE chunk_fts MATCH ?
+          ORDER BY bm25_score
+          LIMIT ?
+        )
+        SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text,
+               c.folder, c.filename, c.tags, c.modified_at, hits.bm25_score
+        FROM hits
+        JOIN chunks c ON c.id = hits.id
+        ORDER BY hits.bm25_score
+        """,
+        (query, candidate_limit),
+    ).fetchall()
+    matches = [
+        {
+            "id": row[0],
+            "path": row[1],
+            "heading": row[2] or "",
+            "start_line": row[3],
+            "end_line": row[4],
+            "text": row[5],
+            "folder": row[6] or "",
+            "filename": row[7] or "",
+            "tags": decode_tags(row[8]),
+            "modified_at": row[9],
+            "score": row[10],
+            "source": "keyword",
+        }
+        for row in rows
+    ]
+    if has_filters(filters):
+        matches = [match for match in matches if metadata_matches(match, filters)]
+    return matches[:limit]
+
+
+def merge_matches(vector: list[dict], keyword: list[dict], limit: int) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for source, matches in (("vector", vector), ("keyword", keyword)):
+        for rank, match in enumerate(matches, 1):
+            existing = merged.setdefault(match["id"], {**match, "score": 0.0, "source": source})
+            existing["score"] += 1 / (60 + rank)
+            if source not in existing["source"]:
+                existing["source"] += f"+{source}"
+            if source == "vector":
+                existing["distance"] = match.get("distance")
+    return sorted(merged.values(), key=lambda match: match["score"], reverse=True)[:limit]
 
 
 def rank_by_embedding(qvec: list[float], docs: list[dict], limit: int):
@@ -608,14 +756,20 @@ def cli_filters(args) -> dict:
     }
 
 
-def ask(db: Path, question: str, limit: int, filters: dict | None = None) -> str:
+def ask(
+    db: Path,
+    question: str,
+    limit: int,
+    filters: dict | None = None,
+    mode: str = "hybrid",
+) -> str:
     started = time.monotonic()
     con = connect(db)
-    matches = search_con(con, question, limit, filters)
+    matches = search_con(con, question, limit, filters, mode)
     if not matches:
         raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
     answer = chat(question, matches)
-    log_query(con, question, limit, matches, answer, time.monotonic() - started)
+    log_query(con, question, limit, mode, matches, answer, time.monotonic() - started)
     return answer
 
 
@@ -623,6 +777,7 @@ def log_query(
     con: sqlite3.Connection,
     question: str,
     limit: int,
+    mode: str,
     matches: list[dict],
     answer: str,
     elapsed_s: float,
@@ -631,10 +786,10 @@ def log_query(
     cur = con.execute(
         """
         INSERT INTO queries
-          (question, limit_n, chat_model, embed_model, answer, latency_ms)
-        VALUES (?, ?, ?, ?, ?, ?)
+          (question, limit_n, search_mode, chat_model, embed_model, answer, latency_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (question, limit, CHAT_MODEL, EMBED_MODEL, answer, round(elapsed_s * 1000)),
+        (question, limit, mode, CHAT_MODEL, EMBED_MODEL, answer, round(elapsed_s * 1000)),
     )
     query_id = cur.lastrowid
     for rank, match in enumerate(matches, 1):
@@ -666,7 +821,7 @@ def recent_logs(db: Path, limit: int):
     con = connect(db)
     return con.execute(
         """
-        SELECT id, created_at, latency_ms, question
+        SELECT id, created_at, latency_ms, COALESCE(search_mode, ''), question
         FROM queries
         ORDER BY id DESC
         LIMIT ?
@@ -697,17 +852,17 @@ def eval_hit(case: dict, matches: list[dict]) -> bool:
     )
 
 
-def run_eval(db: Path, path: Path, limit: int) -> bool:
+def run_eval(db: Path, path: Path, limit: int, mode: str = "hybrid") -> bool:
     cases = load_eval_cases(path)
     passed = 0
     for case in cases:
-        matches = search(db, case["question"], limit)
+        matches = search(db, case["question"], limit, mode=mode)
         ok = eval_hit(case, matches)
         passed += int(ok)
         status = "PASS" if ok else "FAIL"
         got = ", ".join(match["path"] for match in matches[:3])
         print(f"{status}\t{case['question']}\tgot: {got}")
-    print(f"{passed}/{len(cases)} retrieval cases passed at limit={limit}")
+    print(f"{passed}/{len(cases)} retrieval cases passed at limit={limit} mode={mode}")
     return passed == len(cases)
 
 
@@ -729,6 +884,34 @@ def selftest():
         chunks = list(markdown_chunks(note, "Algorithms.md"))
         assert chunks[0]["heading"] == "Search"
         assert "halves" in chunks[0]["text"]
+        con.execute(
+            """
+            INSERT INTO chunks
+              (id, path, heading, start_line, end_line, text,
+               folder, filename, tags, modified_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "Algorithms.md:1",
+                "Algorithms.md",
+                "Search",
+                1,
+                2,
+                "Binary search halves a sorted list.",
+                "",
+                "Algorithms.md",
+                "[]",
+                0,
+            ),
+        )
+        assert rebuild_fts(con) == 1
+        assert fts_query("what is binary search?") == '"binary" OR "search"'
+        assert fts_search(con, "binary search", 1)[0]["path"] == "Algorithms.md"
+        assert merge_matches(
+            [{"id": "a", "path": "A.md", "score": 0.0, "source": "vector"}],
+            [{"id": "a", "path": "A.md", "score": 0.0, "source": "keyword"}],
+            1,
+        )[0]["source"] == "vector+keyword"
         docs = [
             {"path": "Search.md", "embedding": [1.0, 0.0]},
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},
@@ -750,6 +933,7 @@ def selftest():
             con,
             "binary search?",
             1,
+            "vector",
             [
                 {
                     "id": "Algorithms.md:1",
@@ -780,11 +964,13 @@ def main():
     q.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
     q.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
     q.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
+    q.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
     ev = sub.add_parser("eval")
     ev.add_argument("--file", type=Path, default=DEFAULT_EVALS)
     ev.add_argument("--limit", type=int, default=6)
+    ev.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     sub.add_parser("selftest")
     args = parser.parse_args()
 
@@ -796,12 +982,12 @@ def main():
             f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
         )
     elif args.cmd == "ask":
-        print(ask(args.db, " ".join(args.question), args.limit, cli_filters(args)))
+        print(ask(args.db, " ".join(args.question), args.limit, cli_filters(args), args.search))
     elif args.cmd == "logs":
-        for qid, created_at, latency_ms, question in recent_logs(args.db, args.limit):
-            print(f"{qid}\t{created_at}\t{latency_ms}ms\t{question}")
+        for qid, created_at, latency_ms, mode, question in recent_logs(args.db, args.limit):
+            print(f"{qid}\t{created_at}\t{latency_ms}ms\t{mode}\t{question}")
     elif args.cmd == "eval":
-        if not run_eval(args.db, args.file, args.limit):
+        if not run_eval(args.db, args.file, args.limit, args.search):
             raise SystemExit(1)
     elif args.cmd == "selftest":
         selftest()

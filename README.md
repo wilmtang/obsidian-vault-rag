@@ -65,12 +65,13 @@ rag.py index
   -> embed missing or stale chunks with text-multilingual-embedding-002
   -> store chunk text, metadata, and JSON vectors in chunks
   -> rebuild vec_chunks, a sqlite-vec virtual table
+  -> rebuild chunk_fts, a SQLite FTS5 keyword index
 
 rag.py ask "question"
   -> embed the question
-  -> serialize the query vector for sqlite-vec
-  -> query vec_chunks with embedding MATCH ? AND k = ?
-  -> join matching rowids back to chunks
+  -> retrieve semantic candidates from vec_chunks
+  -> retrieve keyword candidates from chunk_fts
+  -> merge both result sets by reciprocal-rank score
   -> format them as cited context
   -> POST to /chat/completions on the relay
   -> print the answer
@@ -112,6 +113,7 @@ CREATE TABLE queries (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   question TEXT NOT NULL,
   limit_n INTEGER NOT NULL,
+  search_mode TEXT,
   chat_model TEXT NOT NULL,
   embed_model TEXT NOT NULL,
   answer TEXT NOT NULL,
@@ -133,11 +135,18 @@ CREATE TABLE query_matches (
 );
 ```
 
-It also has one sqlite-vec virtual table:
+It also has two virtual tables:
 
 ```sql
 CREATE VIRTUAL TABLE vec_chunks USING vec0(
   embedding float[768]
+);
+
+CREATE VIRTUAL TABLE chunk_fts USING fts5(
+  id UNINDEXED,
+  path,
+  heading,
+  text
 );
 ```
 
@@ -190,6 +199,10 @@ Keeping JSON vectors in `chunks` looks redundant, but it is deliberate. The JSON
 column is the durable, easy-to-inspect source; `vec_chunks` is the query index.
 If the sqlite-vec table is missing or stale, `python rag.py index` can rebuild
 it without calling the embedding API again.
+
+`chunk_fts` is the keyword index. It exists because embeddings are not good at
+every retrieval problem. Exact error strings, command names, function names,
+URLs, acronyms, and rare note titles often need lexical matching.
 
 `queries` and `query_matches` are the debugging trail. Each answered question
 records the user question, models, limit, latency, final answer, and the ranked
@@ -286,7 +299,7 @@ Chunk size is a tradeoff:
 
 ## Retrieval
 
-This repo uses embedding retrieval.
+This repo uses hybrid retrieval by default.
 
 At indexing time, each chunk is embedded from:
 
@@ -303,6 +316,8 @@ question -> embedding vector
 query vector -> sqlite_vec.serialize_float32(...)
 vec_chunks.embedding MATCH ? AND k = limit
 vec_chunks.rowid -> chunks.rowid
+question terms -> FTS5 MATCH query
+vector candidates + keyword candidates -> reciprocal-rank merge
 ```
 
 Filenames and headings are included in the document embedding input, so a
@@ -314,9 +329,17 @@ The top chunks are passed to the model. Default limit:
 python rag.py ask "question" --limit 6
 ```
 
-The query runs through a `sqlite-vec` virtual table named `vec_chunks`, then
-joins the matching rowids back to `chunks` for path, heading, line range, and
-text.
+You can force one retrieval mode while debugging:
+
+```bash
+python rag.py ask "sqlite load_extension" --search vector
+python rag.py ask "sqlite load_extension" --search keyword
+python rag.py ask "sqlite load_extension" --search hybrid
+```
+
+The vector side runs through a `sqlite-vec` virtual table named `vec_chunks`,
+then joins the matching rowids back to `chunks` for path, heading, line range,
+and text.
 
 The sqlite-vec query shape is:
 
@@ -329,6 +352,33 @@ ORDER BY v.distance;
 ```
 
 `distance` comes from sqlite-vec. Lower distance means closer vector match.
+
+## Hybrid Search
+
+Hybrid search solves the split between "meaning" and "literal text." Vector
+search is good when the question uses different words than the note. Keyword
+search is better when the question includes an exact command, symbol, error, or
+proper noun.
+
+The current flow is:
+
+```text
+question
+  -> vector search top candidates from vec_chunks
+  -> keyword search top candidates from chunk_fts
+  -> merge by reciprocal-rank score
+  -> send final top --limit chunks to the LLM
+```
+
+The merge is intentionally plain. A chunk gets score from its vector rank, its
+keyword rank, or both. Chunks found by both signals usually rise because two
+different retrieval methods agree. The `source` field logged in `query_matches`
+shows `vector`, `keyword`, or `vector+keyword`.
+
+This avoids a common RAG failure: an embedding model understands the concept but
+misses the one literal string the user typed. For example, `load_extension`, a
+shell command, or a pasted error message should be retrievable even if the
+embedding neighborhood is mediocre.
 
 ## Structured Lookup vs Semantic Search
 

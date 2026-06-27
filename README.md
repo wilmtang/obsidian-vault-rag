@@ -4,33 +4,42 @@ Tiny local RAG for the iCloud Obsidian vault.
 
 ```bash
 cd ~/Dev/obsidian-vault-rag
-python3 rag.py index
-python3 rag.py ask "what are my notes about binary search?"
+/opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python rag.py index
+python rag.py ask "what are my notes about binary search?"
 ```
 
 The short version:
 
 ```text
-Markdown notes -> SQLite chunks -> local retrieval -> Gemini Vertex Relay answer
+Markdown notes -> SQLite chunks + embeddings -> vector retrieval -> Gemini Vertex Relay answer
 ```
 
 This is intentionally boring. There is one Python file, one SQLite database, no
-framework, no copied API key, and no vector database yet.
+framework, and no separate vector database.
+
+The one non-stdlib dependency is `sqlite-vec`. On this Mac, the default
+`python3` build cannot load SQLite extensions, so the project uses a local venv
+created from Homebrew Python.
 
 ## What This Does
 
 The script has two commands:
 
 ```bash
-python3 rag.py index
-python3 rag.py ask "question"
+python rag.py index
+python rag.py ask "question"
 ```
 
 `index` scans the vault for `*.md` files, splits them into chunks, and writes
-those chunks into `vault-rag.sqlite3`.
+those chunks into `vault-rag.sqlite3`. It also calls the relay embedding API and
+stores each chunk vector in the same database.
 
-`ask` retrieves the most relevant chunks from SQLite, sends only those chunks
-plus the user question to the Gemini Vertex Relay, and prints the model answer.
+`ask` embeds the user question, retrieves the nearest stored chunk vectors from
+SQLite, sends only those chunks plus the question to the Gemini Vertex Relay,
+and prints the model answer.
 
 The model is instructed to answer only from the provided context and cite chunks
 like `[1]`, `[2]`, etc.
@@ -53,12 +62,15 @@ rag.py index
   -> skip unchanged files
   -> split changed files by Markdown headings
   -> split oversized sections into smaller overlapping chunks
-  -> store chunk text and metadata in SQLite
+  -> embed missing or stale chunks with text-multilingual-embedding-002
+  -> store chunk text, metadata, and JSON vectors in chunks
+  -> rebuild vec_chunks, a sqlite-vec virtual table
 
 rag.py ask "question"
-  -> load chunks from SQLite
-  -> score chunks against the question
-  -> take top N chunks
+  -> embed the question
+  -> serialize the query vector for sqlite-vec
+  -> query vec_chunks with embedding MATCH ? AND k = ?
+  -> join matching rowids back to chunks
   -> format them as cited context
   -> POST to /chat/completions on the relay
   -> print the answer
@@ -86,7 +98,17 @@ CREATE TABLE chunks (
   heading TEXT,
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
-  text TEXT NOT NULL
+  text TEXT NOT NULL,
+  embedding TEXT,
+  embedding_model TEXT
+);
+```
+
+It also has one sqlite-vec virtual table:
+
+```sql
+CREATE VIRTUAL TABLE vec_chunks USING vec0(
+  embedding float[768]
 );
 ```
 
@@ -102,6 +124,7 @@ heading:    1008. Construct Binary Search Tree from Preorder Traversal
 start_line: 1234
 end_line:   1288
 text:       ...
+embedding:  [0.0123, -0.0456, ...]
 ```
 
 The chunk id is currently:
@@ -113,9 +136,27 @@ The chunk id is currently:
 That is enough for this vault. If the database needed stable chunk ids across
 heading edits, the next step would be content-hash ids.
 
-Why not store embeddings here yet? Because the current retrieval path does not
-produce embeddings. Adding an `embedding` column before there is an embedding
-model would make the schema look more serious without making answers better.
+`embedding` is stored as JSON text. That is not the most compact format, but it
+keeps the first version inspectable with plain SQLite and Python. The current
+model returns 768-dimensional vectors.
+
+`vec_chunks` is rebuilt from `chunks.embedding`. It stores the same vectors in
+the format sqlite-vec needs for nearest-neighbor search. The rowid of each
+`vec_chunks` row matches the rowid of the corresponding `chunks` row:
+
+```text
+vec_chunks.rowid -> chunks.rowid
+```
+
+That makes retrieval a two-step operation:
+
+1. Use sqlite-vec to find the nearest vector rowids.
+2. Join those rowids back to `chunks` for text and citation metadata.
+
+Keeping JSON vectors in `chunks` looks redundant, but it is deliberate. The JSON
+column is the durable, easy-to-inspect source; `vec_chunks` is the query index.
+If the sqlite-vec table is missing or stale, `python rag.py index` can rebuild
+it without calling the embedding API again.
 
 ## Indexing
 
@@ -128,7 +169,7 @@ Indexing starts at the default vault:
 You can override it:
 
 ```bash
-python3 rag.py --vault "/path/to/vault" index
+python rag.py --vault "/path/to/vault" index
 ```
 
 The indexer only reads Markdown:
@@ -143,8 +184,10 @@ For each file:
 2. Compare it with the previous hash in `files`.
 3. If unchanged, skip the file.
 4. If changed, delete that file's old chunks.
-5. Re-split and insert fresh chunks.
+5. Re-split and insert fresh chunks with empty embeddings.
 6. Delete database rows for Markdown files that no longer exist.
+7. Embed any chunk whose vector is missing or whose `embedding_model` is stale.
+8. Rebuild `vec_chunks` from the stored embeddings.
 
 This gives cheap consistency without filesystem watchers. Re-running `index` is
 the update mechanism.
@@ -154,11 +197,20 @@ The main invariant is:
 ```text
 files.path hash matches current note text
 chunks rows for that path were produced from that exact text
+chunks.embedding_model matches the configured embedding model
+vec_chunks has one row per chunk row
 ```
 
 The script preserves that by deleting and reinserting all chunks for a changed
 file in one transaction. That is less clever than chunk-level diffing and much
 harder to get wrong.
+
+Embeddings are backfilled after chunk writes. This means a clean re-run can say
+`0 changed files` but still embed chunks if a previous run stopped midway or the
+embedding model changed.
+
+`vec_chunks` is rebuilt every index run. That is cheap for this vault and avoids
+edge cases where a chunk row changes but the vector index is not updated.
 
 ## Chunking
 
@@ -176,7 +228,7 @@ Oversized sections are split around `RAG_CHUNK_CHARS`, default `3200`, with a
 small overlap, default `300` characters:
 
 ```bash
-RAG_CHUNK_CHARS=2400 RAG_CHUNK_OVERLAP=200 python3 rag.py index
+RAG_CHUNK_CHARS=2400 RAG_CHUNK_OVERLAP=200 python rag.py index
 ```
 
 The overlap is a cheap guard against cutting an explanation exactly where the
@@ -190,34 +242,49 @@ Chunk size is a tradeoff:
 
 ## Retrieval
 
-This repo currently does lexical retrieval, not semantic vector search.
+This repo uses embedding retrieval.
 
-At query time, the script tokenizes:
-
-```text
-question
-path + heading + chunk text
-```
-
-Then it scores each chunk with a small TF-IDF-like formula:
+At indexing time, each chunk is embedded from:
 
 ```text
-score += (1 + log(term_frequency)) * query_term_frequency * inverse_document_frequency
+path
+heading
+chunk text
 ```
 
-Common English stop words like `the`, `what`, and `how` are ignored. Filenames
-and headings are included in scoring, so a question like "shell-recipes" can find
-`Recipes/shell-recipes.md` even if the exact words are sparse inside the chunk.
+At query time:
+
+```text
+question -> embedding vector
+query vector -> sqlite_vec.serialize_float32(...)
+vec_chunks.embedding MATCH ? AND k = limit
+vec_chunks.rowid -> chunks.rowid
+```
+
+Filenames and headings are included in the document embedding input, so a
+question like "shell-recipes" can still find `Recipes/shell-recipes.md`.
 
 The top chunks are passed to the model. Default limit:
 
 ```bash
-python3 rag.py ask "question" --limit 6
+python rag.py ask "question" --limit 6
 ```
 
-This is O(number of chunks) per question. For the current vault, that is fine.
-If the vault grows to tens of thousands of chunks, this is the first part to
-replace with SQLite FTS, sqlite-vec, or another vector index.
+The query runs through a `sqlite-vec` virtual table named `vec_chunks`, then
+joins the matching rowids back to `chunks` for path, heading, line range, and
+text.
+
+The sqlite-vec query shape is:
+
+```sql
+SELECT c.path, c.heading, c.start_line, c.end_line, c.text, v.distance
+FROM vec_chunks v
+JOIN chunks c ON c.rowid = v.rowid
+WHERE v.embedding MATCH ? AND k = ?
+ORDER BY v.distance;
+```
+
+`distance` comes from sqlite-vec. Lower distance means closer vector match.
 
 ## Structured Lookup vs Semantic Search
 
@@ -246,7 +313,7 @@ The code uses structured lookup for:
 3. Removing deleted files from the index.
 4. Producing citations with path and line range.
 
-Semantic search would mean:
+Semantic search here means:
 
 ```text
 chunk text -> embedding vector
@@ -254,10 +321,8 @@ question -> embedding vector
 nearest vectors -> retrieved chunks
 ```
 
-That is not implemented yet. The existing Gemini relay currently exposes chat
-models, and `/v1/embeddings` rejected `text-embedding-004`, so adding embeddings
-would first require exposing an embedding model through the relay or calling an
-embedding provider directly.
+That is now implemented with the relay model
+`text-multilingual-embedding-002`.
 
 ## Generation
 
@@ -294,25 +359,84 @@ cite irrelevant context or say there is not enough context.
 
 ## Config And Secrets
 
-No API key is copied into this repo.
+Credentials live in the repo-local `.env` file:
+
+```bash
+PROXY_URL="https://..."
+API_KEY="..."
+RAG_BASE_URL="https://..."
+LITELLM_MASTER_KEY="..."
+```
+
+`.env` is ignored by git and should stay local.
 
 Runtime lookup order:
 
-1. `LITELLM_MASTER_KEY` / `RAG_BASE_URL`
-2. `OPENAI_API_KEY` / `OPENAI_BASE_URL`
-3. `PROXY_URL` and `API_KEY` in
-   `~/Dev/gemini-vertex-relay/validate_billing_setup.sh`
+1. Exported environment variables.
+2. Values from `./.env`.
+
+Accepted names:
+
+```text
+RAG_BASE_URL / OPENAI_BASE_URL / PROXY_URL
+LITELLM_MASTER_KEY / OPENAI_API_KEY / API_KEY
+```
 
 Default model:
 
 ```bash
-RAG_CHAT_MODEL=gemini-flash-3.5-high python3 rag.py ask "question"
+RAG_CHAT_MODEL=gemini-flash-3.5-high python rag.py ask "question"
 ```
 
-The fallback to `validate_billing_setup.sh` exists because that project already
-has the relay endpoint and bearer key. It is convenient, but it is also brittle:
-renaming that file or moving the key breaks this script. The cleaner long-term
-version is environment variables.
+Default embedding model:
+
+```bash
+RAG_EMBED_MODEL=text-multilingual-embedding-002 python rag.py index
+```
+
+Useful embedding batch knob:
+
+```bash
+RAG_EMBED_BATCH=8 python rag.py index
+```
+
+The RAG repo does not read credentials from `~/Dev/gemini-vertex-relay`.
+
+## Python And sqlite-vec
+
+`sqlite-vec` is a SQLite extension. The Python `sqlite3` module must expose
+`load_extension`.
+
+On this machine:
+
+```text
+default python3: cannot load SQLite extensions
+Homebrew python@3.14: can load SQLite extensions
+```
+
+Use the repo venv:
+
+```bash
+cd ~/Dev/obsidian-vault-rag
+/opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Then run:
+
+```bash
+python rag.py index
+python rag.py ask "question"
+```
+
+If you see:
+
+```text
+This Python sqlite3 cannot load extensions
+```
+
+you are using the wrong Python for sqlite-vec.
 
 ## TLS Fallback
 
@@ -330,11 +454,12 @@ There is no file watcher.
 Use:
 
 ```bash
-python3 rag.py index
+python rag.py index
 ```
 
 Run it after editing notes. Because indexing is hash-based, unchanged files are
-skipped. In the current vault, a clean re-run reports `0 changed files`.
+skipped. In the current vault, a clean re-run reports `0 changed files`,
+`0 embedded chunks`, and `1946 sqlite-vec rows` rebuilt.
 
 Add a watcher only if manually re-running this becomes annoying.
 
@@ -343,13 +468,13 @@ Add a watcher only if manually re-running this becomes annoying.
 Local self-check:
 
 ```bash
-python3 rag.py selftest
+python rag.py selftest
 ```
 
 Syntax check:
 
 ```bash
-python3 -m py_compile rag.py
+python -m py_compile rag.py
 ```
 
 Fresh end-to-end check:
@@ -357,9 +482,9 @@ Fresh end-to-end check:
 ```bash
 DB=/tmp/obsidian-vault-rag-e2e.sqlite3
 rm -f "$DB"
-python3 rag.py --db "$DB" index
-python3 rag.py --db "$DB" ask "what are my notes about shell-recipes?"
-python3 rag.py --db "$DB" ask "what are my notes about binary search?"
+python rag.py --db "$DB" index
+python rag.py --db "$DB" ask "what are my notes about shell-recipes?"
+python rag.py --db "$DB" ask "what are my notes about binary search?"
 rm -f "$DB"
 ```
 
@@ -367,33 +492,35 @@ That tests:
 
 1. Markdown scan.
 2. SQLite writes.
-3. Retrieval.
+3. Embedding API calls.
 4. Relay auth.
-5. Gemini answer generation.
+5. sqlite-vec index rebuild.
+6. Vector retrieval.
+7. Gemini answer generation.
 
 ## Limitations
 
 Current deliberate limits:
 
-1. No embeddings yet.
-2. No OCR for PNGs.
-3. No Obsidian-specific parsing for frontmatter, tags, backlinks, or
+1. No OCR for PNGs.
+2. No Obsidian-specific parsing for frontmatter, tags, backlinks, or
    `[[wikilinks]]`.
-4. No reranker.
-5. No streaming output.
-6. No watcher.
+3. No reranker.
+4. No streaming output.
+5. No watcher.
+6. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The first useful upgrade is probably embeddings. The second is parsing
-frontmatter/tags/links into structured SQLite columns.
+The next useful upgrade is probably parsing frontmatter/tags/links into
+structured SQLite columns.
 
 ## Debugging Bad Answers
 
 Bad answers usually come from one of three places:
 
-1. The note was not indexed: run `python3 rag.py index`.
+1. The note was not indexed: run `python rag.py index`.
 2. Retrieval picked the wrong chunks: lower or raise `--limit`, or inspect the
    chunk table directly with `sqlite3 vault-rag.sqlite3`.
 3. The right chunks were retrieved but the model ignored them: tighten the prompt
@@ -401,3 +528,19 @@ Bad answers usually come from one of three places:
 
 Do not start by changing the model. First prove the right evidence is being sent
 to the model.
+
+If retrieval fails with:
+
+```text
+sqlite-vec index is stale
+```
+
+run:
+
+```bash
+python rag.py index
+```
+
+That rebuilds `vec_chunks` from the stored embeddings. It should not call the
+embedding API again unless chunks are missing vectors or the embedding model
+changed.

@@ -12,7 +12,6 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-from collections import Counter
 from pathlib import Path
 
 
@@ -22,52 +21,18 @@ from pathlib import Path
 DEFAULT_VAULT = Path(
     "~/Library/Mobile Documents/iCloud~md~obsidian/Documents/iCloud Vault"
 ).expanduser()
-DEFAULT_RELAY_PROJECT = Path("~/Dev/gemini-vertex-relay").expanduser()
 DEFAULT_DB = Path(__file__).with_name("vault-rag.sqlite3")
+DEFAULT_ENV = Path(__file__).with_name(".env")
 CHAT_MODEL = os.environ.get("RAG_CHAT_MODEL", "gemini-flash-3.5-high")
+EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", "text-multilingual-embedding-002")
+EMBED_BATCH = int(os.environ.get("RAG_EMBED_BATCH", "16"))
+EMBED_DIMS = int(os.environ.get("RAG_EMBED_DIMS", "768"))
 MAX_CHARS = int(os.environ.get("RAG_CHUNK_CHARS", "3200"))
 OVERLAP = int(os.environ.get("RAG_CHUNK_OVERLAP", "300"))
-
-# Tokenization is intentionally lexical, not semantic. It keeps words that matter
-# for code notes, like c++, gpt-4.1, foo_bar, and shell flags.
-TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+#.-]*|[\u4e00-\u9fff]", re.I)
-STOP = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "for",
-    "from",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "of",
-    "on",
-    "or",
-    "that",
-    "the",
-    "this",
-    "to",
-    "was",
-    "what",
-    "when",
-    "where",
-    "with",
-}
 
 
 def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def tokens(text: str) -> list[str]:
-    return [t.lower() for t in TOKEN_RE.findall(text) if t.lower() not in STOP]
 
 
 def connect(db: Path) -> sqlite3.Connection:
@@ -89,10 +54,17 @@ def connect(db: Path) -> sqlite3.Connection:
           heading TEXT,
           start_line INTEGER NOT NULL,
           end_line INTEGER NOT NULL,
-          text TEXT NOT NULL
+          text TEXT NOT NULL,
+          embedding TEXT,
+          embedding_model TEXT
         )
         """
     )
+    cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
+    if "embedding" not in cols:
+        con.execute("ALTER TABLE chunks ADD COLUMN embedding TEXT")
+    if "embedding_model" not in cols:
+        con.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT")
     return con
 
 
@@ -151,8 +123,8 @@ def markdown_chunks(path: Path, rel: str):
         yield from flush(len(lines))
 
 
-def index(vault: Path, db: Path) -> int:
-    """Refresh the SQLite index, touching only files whose content hash changed."""
+def index(vault: Path, db: Path) -> tuple[int, int, int]:
+    """Refresh chunks and embeddings, touching only changed or missing rows."""
     con = connect(db)
     seen = set()
     changed = 0
@@ -196,13 +168,36 @@ def index(vault: Path, db: Path) -> int:
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         con.execute("DELETE FROM files WHERE path = ?", (rel,))
 
+    embedded = embed_pending_chunks(con)
+    vec_rows = rebuild_vec_index(con)
     con.commit()
-    return changed
+    return changed, embedded, vec_rows
 
 
-def load_chunks(db: Path):
-    """Load chunks and precompute lexical token counts for scoring."""
+def search(db: Path, question: str, limit: int = 6):
+    """Return the top sqlite-vec matches for a question."""
     con = connect(db)
+    qvec = embed_texts([question])[0]
+    return vec_search(con, qvec, limit)
+
+
+def vec_search(con: sqlite3.Connection, qvec: list[float], limit: int = 6):
+    """Query the sqlite-vec virtual table and join back to chunk metadata."""
+    sqlite_vec = ensure_vec(con)
+    total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    vec_total = con.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0]
+    if total and vec_total != total:
+        raise SystemExit("sqlite-vec index is stale. Run `python rag.py index` first.")
+    rows = con.execute(
+        """
+        SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text, v.distance
+        FROM vec_chunks v
+        JOIN chunks c ON c.rowid = v.rowid
+        WHERE v.embedding MATCH ? AND k = ?
+        ORDER BY v.distance
+        """,
+        (sqlite_vec.serialize_float32(qvec), limit),
+    ).fetchall()
     return [
         {
             "id": row[0],
@@ -211,83 +206,54 @@ def load_chunks(db: Path):
             "start_line": row[3],
             "end_line": row[4],
             "text": row[5],
-            # Include path and heading so exact note names can win even when the
-            # body text is sparse.
-            "tokens": Counter(
-                tokens(
-                    f"{row[1].replace('/', ' ').replace('.', ' ')} "
-                    f"{row[2] or ''}\n{row[5]}"
-                )
-            ),
+            "distance": row[6],
         }
-        for row in con.execute(
-            "SELECT id, path, heading, start_line, end_line, text FROM chunks"
-        )
+        for row in rows
     ]
 
 
-def search(db: Path, question: str, limit: int = 6):
-    """Return the top lexical matches for a question."""
-    docs = load_chunks(db)
-    if not docs:
-        return []
-
-    q = Counter(tokens(question))
-    if not q:
-        return []
-
-    df = Counter()
-    for doc in docs:
-        df.update(doc["tokens"].keys())
-
-    # Small TF-IDF-style scorer. Good enough while the corpus is tiny; replace
-    # this with embeddings when lexical misses become common.
-    scored = []
-    for doc in docs:
-        score = 0.0
-        for term, qtf in q.items():
-            tf = doc["tokens"].get(term, 0)
-            if not tf:
-                continue
-            idf = math.log((len(docs) + 1) / (df[term] + 0.5))
-            score += (1 + math.log(tf)) * qtf * idf
-        if score:
-            scored.append((score, doc))
+def rank_by_embedding(qvec: list[float], docs: list[dict], limit: int):
+    scored = [(cosine(qvec, doc["embedding"]), doc) for doc in docs]
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [doc for _, doc in scored[:limit]]
 
 
-def read_relay_assignment(script: Path, name: str) -> str:
-    """Read simple NAME="value" assignments from the existing relay script."""
-    if not script.exists():
-        return ""
-    match = re.search(
-        rf"^{re.escape(name)}=\"([^\"]+)\"",
-        script.read_text(encoding="utf-8", errors="replace"),
-        re.M,
-    )
-    return match.group(1) if match else ""
+def load_env(path: Path = DEFAULT_ENV):
+    """Load simple KEY=value lines from the repo-local .env without overwriting env."""
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or key in os.environ:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ[key] = value
 
 
 def relay_config() -> tuple[str, str]:
-    """Resolve relay URL and key without copying secrets into this repo."""
-    project = Path(os.environ.get("RELAY_PROJECT", DEFAULT_RELAY_PROJECT))
-    script = project / "validate_billing_setup.sh"
+    """Resolve relay URL and key from exported env or this repo's local .env."""
+    load_env()
     base_url = (
         os.environ.get("RAG_BASE_URL")
         or os.environ.get("OPENAI_BASE_URL")
-        or read_relay_assignment(script, "PROXY_URL")
+        or os.environ.get("PROXY_URL")
     )
     api_key = (
         os.environ.get("LITELLM_MASTER_KEY")
         or os.environ.get("OPENAI_API_KEY")
-        or read_relay_assignment(script, "API_KEY")
+        or os.environ.get("API_KEY")
     )
     if not base_url or not api_key:
         raise SystemExit(
-            "Missing relay config. Set RAG_BASE_URL and LITELLM_MASTER_KEY, "
-            "or keep ~/Dev/gemini-vertex-relay/validate_billing_setup.sh readable."
+            "Missing relay config. Add RAG_BASE_URL and LITELLM_MASTER_KEY "
+            "to .env, or export them."
         )
     return base_url.rstrip("/"), api_key
 
@@ -348,6 +314,114 @@ def post_json(url: str, api_key: str, payload: dict) -> dict:
     return json.loads(run.stdout)
 
 
+def ensure_vec(con: sqlite3.Connection):
+    """Load sqlite-vec and create the vector table."""
+    try:
+        import sqlite_vec
+    except ImportError:
+        raise SystemExit("Missing sqlite-vec. Run `python -m pip install -r requirements.txt`.")
+    if not hasattr(con, "load_extension"):
+        raise SystemExit(
+            "This Python sqlite3 cannot load extensions. Use a venv from a Python "
+            "with load_extension support, for example `.venv/bin/python rag.py ...`."
+        )
+    if hasattr(con, "enable_load_extension"):
+        con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    if hasattr(con, "enable_load_extension"):
+        con.enable_load_extension(False)
+    con.execute(
+        f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[{EMBED_DIMS}])"
+    )
+    return sqlite_vec
+
+
+def rebuild_vec_index(con: sqlite3.Connection) -> int:
+    """Rebuild sqlite-vec from stored chunk embeddings."""
+    sqlite_vec = ensure_vec(con)
+    rows = con.execute(
+        """
+        SELECT rowid, embedding
+        FROM chunks
+        WHERE embedding IS NOT NULL AND embedding_model = ?
+        ORDER BY rowid
+        """,
+        (EMBED_MODEL,),
+    ).fetchall()
+    total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    if total and len(rows) != total:
+        raise SystemExit("Missing embeddings. Run `python rag.py index` first.")
+    con.execute("DELETE FROM vec_chunks")
+    for rowid, embedding in rows:
+        vector = json.loads(embedding)
+        if len(vector) != EMBED_DIMS:
+            raise SystemExit(f"Expected {EMBED_DIMS} dims, got {len(vector)} for rowid {rowid}")
+        con.execute(
+            "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
+            (rowid, sqlite_vec.serialize_float32(vector)),
+        )
+    con.commit()
+    return len(rows)
+
+
+def embedding_input(path: str, heading: str, text: str) -> str:
+    """Embed source location with text so note names and headings remain searchable."""
+    bits = [path]
+    if heading:
+        bits.append(heading)
+    bits.append(text)
+    return "\n".join(bits)
+
+
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    if not texts:
+        return []
+    base_url, api_key = relay_config()
+    data = post_json(
+        f"{base_url}/embeddings",
+        api_key,
+        {"model": EMBED_MODEL, "input": texts},
+    )
+    items = data["data"]
+    if all("index" in item for item in items):
+        items = sorted(items, key=lambda item: item["index"])
+    vectors = [item["embedding"] for item in items]
+    if len(vectors) != len(texts):
+        raise SystemExit(f"Embedding count mismatch: expected {len(texts)}, got {len(vectors)}")
+    return vectors
+
+
+def embed_pending_chunks(con: sqlite3.Connection) -> int:
+    """Backfill missing or stale vectors into the local SQLite DB."""
+    pending = con.execute(
+        """
+        SELECT id, path, heading, text
+        FROM chunks
+        WHERE embedding IS NULL OR embedding_model IS NULL OR embedding_model != ?
+        ORDER BY id
+        """,
+        (EMBED_MODEL,),
+    ).fetchall()
+    for i in range(0, len(pending), EMBED_BATCH):
+        batch = pending[i : i + EMBED_BATCH]
+        texts = [embedding_input(row[1], row[2] or "", row[3]) for row in batch]
+        vectors = embed_texts(texts)
+        for row, vector in zip(batch, vectors):
+            con.execute(
+                "UPDATE chunks SET embedding = ?, embedding_model = ? WHERE id = ?",
+                (json.dumps(vector, separators=(",", ":")), EMBED_MODEL, row[0]),
+            )
+        con.commit()
+    return len(pending)
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
 def chat(question: str, matches: list[dict]) -> str:
     """Ask the relay to answer using only the retrieved chunks."""
     base_url, api_key = relay_config()
@@ -382,19 +456,26 @@ def ask(db: Path, question: str, limit: int) -> str:
 
 
 def selftest():
-    """Minimal regression check for heading chunking and filename retrieval."""
+    """Minimal regression check for chunking, schema migration, and vector ranking."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "Algorithms.md").write_text(
+        note = root / "Algorithms.md"
+        note.write_text(
             "# Search\nBinary search halves a sorted list.\n\n# Graphs\nBFS uses a queue.\n",
             encoding="utf-8",
         )
         db = root / "test.sqlite3"
-        assert index(root, db) == 1
-        hit = search(db, "how does binary search work?", 1)[0]
-        assert hit["heading"] == "Search"
-        assert "halves" in hit["text"]
-        assert search(db, "algorithms", 1)[0]["path"] == "Algorithms.md"
+        con = connect(db)
+        cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
+        assert {"embedding", "embedding_model"} <= cols
+        chunks = list(markdown_chunks(note, "Algorithms.md"))
+        assert chunks[0]["heading"] == "Search"
+        assert "halves" in chunks[0]["text"]
+        docs = [
+            {"path": "Search.md", "embedding": [1.0, 0.0]},
+            {"path": "Graphs.md", "embedding": [0.0, 1.0]},
+        ]
+        assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
 
 
 def main():
@@ -410,9 +491,12 @@ def main():
     args = parser.parse_args()
 
     if args.cmd == "index":
-        changed = index(args.vault, args.db)
+        changed, embedded, vec_rows = index(args.vault, args.db)
         count = connect(args.db).execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        print(f"indexed {changed} changed files, {count} chunks in {args.db}")
+        print(
+            f"indexed {changed} changed files, embedded {embedded} chunks, "
+            f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
+        )
     elif args.cmd == "ask":
         print(ask(args.db, " ".join(args.question), args.limit))
     elif args.cmd == "selftest":

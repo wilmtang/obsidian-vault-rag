@@ -103,6 +103,7 @@ def connect(db: Path) -> sqlite3.Connection:
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           question TEXT NOT NULL,
+          retrieval_question TEXT,
           limit_n INTEGER NOT NULL,
           candidate_n INTEGER,
           search_mode TEXT,
@@ -146,6 +147,8 @@ def connect(db: Path) -> sqlite3.Connection:
         con.execute("ALTER TABLE queries ADD COLUMN candidate_n INTEGER")
     if "search_mode" not in query_cols:
         con.execute("ALTER TABLE queries ADD COLUMN search_mode TEXT")
+    if "retrieval_question" not in query_cols:
+        con.execute("ALTER TABLE queries ADD COLUMN retrieval_question TEXT")
     return con
 
 
@@ -751,27 +754,56 @@ def cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-def chat(question: str, matches: list[dict]) -> str:
-    """Ask the relay to answer using only the retrieved chunks."""
-    base_url, api_key = relay_config()
+def format_context(matches: list[dict]) -> str:
     # Numbered context makes citations cheap: the model can cite [1], [2], etc.
-    context = "\n\n".join(
+    return "\n\n".join(
         f"[{i}] {m['path']}:{m['start_line']}-{m['end_line']}\n{m['text']}"
         for i, m in enumerate(matches, 1)
     )
+
+
+def conversation_query(history: list[tuple[str, str]], question: str) -> str:
+    prior_questions = " ".join(q for q, _ in history[-3:])
+    return f"{prior_questions} {question}" if prior_questions else question
+
+
+def chat_messages(
+    question: str,
+    matches: list[dict],
+    history: list[tuple[str, str]] | None = None,
+) -> list[dict]:
+    context = format_context(matches)
+    prior = ""
+    if history:
+        turns = "\n\n".join(f"User: {q}\nAssistant: {a}" for q, a in history[-3:])
+        prior = f"Conversation so far, for resolving follow-ups only:\n{turns}\n\n"
+    return [
+        {
+            "role": "system",
+            "content": (
+                "Answer using only the current vault context. "
+                "Use the conversation only to understand follow-up wording. "
+                "If the context is not enough, say so. Cite sources like [1]."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"{prior}Current vault context:\n{context}\n\nQuestion: {question}",
+        },
+    ]
+
+
+def chat(
+    question: str,
+    matches: list[dict],
+    history: list[tuple[str, str]] | None = None,
+) -> str:
+    """Ask the relay to answer using only the retrieved chunks."""
+    base_url, api_key = relay_config()
     payload = {
         "model": CHAT_MODEL,
         "temperature": 0.1,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Answer using only the provided vault context. "
-                    "If the context is not enough, say so. Cite sources like [1]."
-                ),
-            },
-            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"},
-        ],
+        "messages": chat_messages(question, matches, history),
     }
     data = post_json(f"{base_url}/chat/completions", api_key, payload)
     return data["choices"][0]["message"]["content"]
@@ -793,12 +825,49 @@ def ask(
     mode: str = "hybrid",
     candidates: int = DEFAULT_CANDIDATES,
 ) -> str:
-    started = time.monotonic()
     con = connect(db)
-    matches = search_con(con, question, limit, filters, mode, candidates)
+    return answer_question(con, question, limit, filters, mode, candidates)
+
+
+def answer_question(
+    con: sqlite3.Connection,
+    question: str,
+    limit: int,
+    filters: dict | None = None,
+    mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
+    history: list[tuple[str, str]] | None = None,
+    retrieval_question: str | None = None,
+) -> str:
+    answer, _ = answer_with_matches(
+        con,
+        question,
+        limit,
+        filters,
+        mode,
+        candidates,
+        history,
+        retrieval_question,
+    )
+    return answer
+
+
+def answer_with_matches(
+    con: sqlite3.Connection,
+    question: str,
+    limit: int,
+    filters: dict | None = None,
+    mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
+    history: list[tuple[str, str]] | None = None,
+    retrieval_question: str | None = None,
+) -> tuple[str, list[dict]]:
+    started = time.monotonic()
+    search_question = retrieval_question or question
+    matches = search_con(con, search_question, limit, filters, mode, candidates)
     if not matches:
         raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
-    answer = chat(question, matches)
+    answer = chat(question, matches, history)
     log_query(
         con,
         question,
@@ -808,8 +877,68 @@ def ask(
         matches,
         answer,
         time.monotonic() - started,
+        search_question,
     )
-    return answer
+    return answer, matches
+
+
+def print_markdown(text: str):
+    if not sys.stdout.isatty():
+        print(text)
+        return
+    try:
+        run = subprocess.run(["glow", "-"], input=text.encode("utf-8"))
+    except FileNotFoundError:
+        print(text)
+        return
+    if run.returncode:
+        print(text)
+
+
+def sources_markdown(matches: list[dict]) -> str:
+    lines = ["## Sources"]
+    for i, match in enumerate(matches, 1):
+        heading = f" - {match['heading']}" if match.get("heading") else ""
+        lines.append(f"[{i}] {match['path']}:{match['start_line']}-{match['end_line']}{heading}")
+    return "\n".join(lines)
+
+
+def chat_loop(
+    db: Path,
+    limit: int,
+    filters: dict | None = None,
+    mode: str = "hybrid",
+    candidates: int = DEFAULT_CANDIDATES,
+):
+    con = connect(db)
+    history: list[tuple[str, str]] = []
+    print("RAG chat mode. Type /exit or press Ctrl-D to quit.")
+    while True:
+        try:
+            question = input("rag> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not question:
+            continue
+        if question == "/reset":
+            history.clear()
+            print("History cleared.")
+            continue
+        if question in {"/exit", "/quit", ":q", "exit", "quit"}:
+            break
+        answer, matches = answer_with_matches(
+            con,
+            question,
+            limit,
+            filters,
+            mode,
+            candidates,
+            history,
+            conversation_query(history, question),
+        )
+        print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
+        history.append((question, answer))
 
 
 def log_query(
@@ -821,17 +950,19 @@ def log_query(
     matches: list[dict],
     answer: str,
     elapsed_s: float,
+    retrieval_question: str | None = None,
 ) -> int:
     """Store one query trace in SQLite so bad answers can be debugged later."""
     cur = con.execute(
         """
         INSERT INTO queries
-          (question, limit_n, candidate_n, search_mode, chat_model, embed_model,
+          (question, retrieval_question, limit_n, candidate_n, search_mode, chat_model, embed_model,
            answer, latency_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             question,
+            retrieval_question,
             limit,
             candidates,
             mode,
@@ -939,7 +1070,7 @@ def selftest():
         cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
         assert {"embedding", "embedding_model"} <= cols
         query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
-        assert {"question", "answer", "latency_ms"} <= query_cols
+        assert {"question", "retrieval_question", "answer", "latency_ms"} <= query_cols
         chunks = list(markdown_chunks(note, "Algorithms.md"))
         assert chunks[0]["heading"] == "Search"
         assert "halves" in chunks[0]["text"]
@@ -984,6 +1115,29 @@ def selftest():
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},
         ]
         assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
+        history = [("what are my binary search notes?", "Binary search halves a sorted list.")]
+        assert conversation_query(history, "what is its complexity?") == (
+            "what are my binary search notes? what is its complexity?"
+        )
+        messages = chat_messages(
+            "what is its complexity?",
+            [
+                {
+                    "path": "Algorithms.md",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "text": "Binary search is O(log n).",
+                }
+            ],
+            history,
+        )
+        assert "Conversation so far" in messages[-1]["content"]
+        assert "Current vault context" in messages[-1]["content"]
+        assert "only the current vault context" in messages[0]["content"]
+        source_text = sources_markdown(
+            [{"path": "Algorithms.md", "heading": "Search", "start_line": 1, "end_line": 2}]
+        )
+        assert "[1] Algorithms.md:1-2 - Search" in source_text
         assert extract_tags("# Search\nUse #algorithm and #cs/search") == [
             "algorithm",
             "cs/search",
@@ -1014,8 +1168,11 @@ def selftest():
             ],
             "Binary search halves a sorted list.",
             0.01,
+            "expanded binary search?",
         )
         assert con.execute("SELECT COUNT(*) FROM query_matches WHERE query_id = ?", (qid,)).fetchone()[0] == 1
+        logged = con.execute("SELECT retrieval_question FROM queries WHERE id = ?", (qid,)).fetchone()[0]
+        assert logged == "expanded binary search?"
         assert eval_hit({"expected_paths": ["Algorithms.md"]}, [{"path": "Algorithms.md", "id": "x"}])
         assert not eval_hit({"expected_paths": ["Graphs.md"]}, [{"path": "Algorithms.md", "id": "x"}])
 
@@ -1034,6 +1191,13 @@ def main():
     q.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
     q.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
     q.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    chat_cmd = sub.add_parser("chat")
+    chat_cmd.add_argument("--limit", type=int, default=6)
+    chat_cmd.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
+    chat_cmd.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
+    chat_cmd.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
+    chat_cmd.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
+    chat_cmd.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
     ev = sub.add_parser("eval")
@@ -1061,6 +1225,14 @@ def main():
                 args.search,
                 args.candidates,
             )
+        )
+    elif args.cmd == "chat":
+        chat_loop(
+            args.db,
+            args.limit,
+            cli_filters(args),
+            args.search,
+            args.candidates,
         )
     elif args.cmd == "logs":
         for qid, created_at, latency_ms, mode, question in recent_logs(args.db, args.limit):

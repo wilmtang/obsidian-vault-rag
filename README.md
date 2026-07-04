@@ -298,6 +298,12 @@ Embeddings are backfilled after chunk writes. This means a clean re-run can say
 `0 changed files` but still embed chunks if a previous run stopped midway or the
 embedding model changed.
 
+Relay calls (embeddings and chat) retry transient failures — HTTP
+`429/500/502/503/529` and timeouts — up to three attempts with exponential
+backoff (1s, then 4s) before giving up, so a single blip no longer aborts a
+long backfill. Each embedding batch is committed as it lands, so even a final
+failure only means re-running `index` to resume.
+
 `vec_chunks` is rebuilt every index run. That is cheap for this vault and avoids
 edge cases where a chunk row changes but the vector index is not updated.
 

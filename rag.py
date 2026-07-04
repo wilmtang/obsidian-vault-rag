@@ -696,6 +696,41 @@ def tls_context():
         return None
 
 
+# Transient relay failures worth retrying: rate limits, gateway/overload 5xx,
+# and Anthropic's 529 "overloaded". A single one of these otherwise kills a whole
+# index backfill mid-run.
+RETRY_STATUSES = {429, 500, 502, 503, 529}
+# Seconds to wait before each retry; its length sets the extra-attempt count, so
+# (1, 4) means up to three attempts total.
+RETRY_BACKOFF = (1, 4)
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """True for transient relay failures — retryable HTTP statuses and timeouts.
+    A TLS cert-verification failure is not retryable (it falls back to curl)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRY_STATUSES
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(getattr(exc, "reason", None), TimeoutError)
+    return False
+
+
+def with_retries(attempt, backoff=RETRY_BACKOFF, sleep=time.sleep):
+    """Call ``attempt`` up to ``len(backoff) + 1`` times, waiting ``backoff[i]``
+    seconds before each retry. Non-retryable errors raise immediately; if every
+    attempt fails, the last exception propagates unchanged."""
+    for wait in backoff:
+        try:
+            return attempt()
+        except Exception as exc:
+            if not is_retryable_error(exc):
+                raise
+            sleep(wait)
+    return attempt()
+
+
 def post_json(url: str, api_key: str, payload: dict) -> dict:
     """POST JSON to the relay, falling back to curl only for local CA failures."""
     body = json.dumps(payload).encode("utf-8")
@@ -708,10 +743,14 @@ def post_json(url: str, api_key: str, payload: dict) -> dict:
         },
         method="POST",
     )
-    try:
+
+    def attempt():
         kwargs = {"context": tls_context()} if tls_context() else {}
         with urllib.request.urlopen(req, timeout=60, **kwargs) as res:
             return json.loads(res.read())
+
+    try:
+        return with_retries(attempt)
     except urllib.error.HTTPError as e:
         msg = e.read().decode("utf-8", errors="replace")
         raise SystemExit(f"Relay request failed: HTTP {e.code}: {msg[:500]}")
@@ -1322,6 +1361,50 @@ def selftest():
         assert logged == "expanded binary search?"
         assert eval_hit({"expected_paths": ["Algorithms.md"]}, [{"path": "Algorithms.md", "id": "x"}])
         assert not eval_hit({"expected_paths": ["Graphs.md"]}, [{"path": "Algorithms.md", "id": "x"}])
+        # P1-4: transient relay errors retry with backoff, then succeed. Sleep is
+        # stubbed so the test does not actually wait.
+        no_sleep = lambda _s: None
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.HTTPError("u", 503, "overloaded", {}, None)
+            return {"ok": True}
+
+        assert with_retries(flaky, backoff=(0, 0), sleep=no_sleep) == {"ok": True}
+        assert len(calls) == 3
+        # A non-retryable status (400) fails immediately without retrying.
+        tries = []
+
+        def bad_request():
+            tries.append(1)
+            raise urllib.error.HTTPError("u", 400, "bad", {}, None)
+
+        try:
+            with_retries(bad_request, backoff=(0, 0), sleep=no_sleep)
+            assert False, "expected HTTPError to propagate"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+        assert len(tries) == 1
+        # A retryable status that never recovers re-raises the last error.
+        persistent = []
+
+        def always_503():
+            persistent.append(1)
+            raise urllib.error.HTTPError("u", 503, "overloaded", {}, None)
+
+        try:
+            with_retries(always_503, backoff=(0, 0), sleep=no_sleep)
+            assert False, "expected HTTPError after exhausting retries"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+        assert len(persistent) == 3
+        assert is_retryable_error(TimeoutError())
+        assert is_retryable_error(urllib.error.URLError(TimeoutError()))
+        assert is_retryable_error(urllib.error.HTTPError("u", 429, "slow", {}, None))
+        assert not is_retryable_error(urllib.error.HTTPError("u", 404, "gone", {}, None))
+        assert not is_retryable_error(urllib.error.URLError(ssl.SSLCertVerificationError()))
 
 
 def main():

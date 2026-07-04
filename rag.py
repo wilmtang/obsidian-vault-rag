@@ -1011,6 +1011,78 @@ def post_json(url: str, api_key: str, payload: dict) -> dict:
     return json.loads(run.stdout)
 
 
+def _truthy(value: str) -> bool:
+    return value.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def stream_enabled() -> bool:
+    """Whether `ask`/`chat` stream the answer token by token (RAG_STREAM, default on)."""
+    return _truthy(os.environ.get("RAG_STREAM", "1"))
+
+
+def sse_content(line: str) -> str | None:
+    """Pull the text delta out of one OpenAI-style SSE ``data:`` line, or None for
+    a comment, keepalive, ``[DONE]``, non-JSON, or a delta with no content."""
+    if not line.startswith("data:"):
+        return None
+    payload = line[len("data:"):].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        obj = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    for choice in obj.get("choices", []):
+        delta = (choice.get("delta") or {}).get("content")
+        if delta:
+            return delta
+    return None
+
+
+def post_stream(url: str, api_key: str, payload: dict, on_delta) -> str:
+    """POST with ``stream: true`` and call ``on_delta(text)`` for each token delta,
+    returning the full accumulated text. Retries the initial connection like
+    ``post_json``; on the local-CA fallback it makes one buffered request and emits
+    the whole answer at once (correct text, just not incremental)."""
+    body = json.dumps({**payload, "stream": True}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    def attempt():
+        kwargs = {"context": tls_context()} if tls_context() else {}
+        return urllib.request.urlopen(req, timeout=120, **kwargs)
+
+    try:
+        res = with_retries(attempt)
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"Relay request failed: HTTP {e.code}: {msg[:500]}")
+    except urllib.error.URLError as e:
+        if not isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            raise
+        # Local CA failure: fall back to a buffered request and emit it in one go.
+        data = post_json(url, api_key, payload)
+        text = data["choices"][0]["message"]["content"]
+        on_delta(text)
+        return text
+
+    parts = []
+    with res:
+        for raw in res:
+            delta = sse_content(raw.decode("utf-8", errors="replace").strip())
+            if delta:
+                parts.append(delta)
+                on_delta(delta)
+    return "".join(parts)
+
+
 def ensure_vec(con: sqlite3.Connection):
     """Load sqlite-vec and create the vector table."""
     try:
@@ -1192,15 +1264,21 @@ def chat(
     question: str,
     matches: list[dict],
     history: list[tuple[str, str]] | None = None,
+    on_delta=None,
 ) -> str:
-    """Ask the relay to answer using only the retrieved chunks."""
+    """Ask the relay to answer using only the retrieved chunks. When ``on_delta``
+    is given, stream the response and call ``on_delta(text)`` for each token delta;
+    either way the full answer text is returned."""
     base_url, api_key = relay_config()
     payload = {
         "model": CHAT_MODEL,
         "temperature": 0.1,
         "messages": chat_messages(question, matches, history),
     }
-    data = post_json(f"{base_url}/chat/completions", api_key, payload)
+    url = f"{base_url}/chat/completions"
+    if on_delta is not None:
+        return post_stream(url, api_key, payload, on_delta)
+    data = post_json(url, api_key, payload)
     return data["choices"][0]["message"]["content"]
 
 
@@ -1221,11 +1299,12 @@ def ask(
     filters: dict | None = None,
     mode: str = "hybrid",
     candidates: int = DEFAULT_CANDIDATES,
+    on_delta=None,
 ) -> tuple[str, list[dict]]:
     """Answer a one-shot question and return both the answer and its sources so
     the caller can print citations (the [1]/[2] the answer refers to)."""
     con = connect(db)
-    return answer_with_matches(con, question, limit, filters, mode, candidates)
+    return answer_with_matches(con, question, limit, filters, mode, candidates, on_delta=on_delta)
 
 
 def answer_with_matches(
@@ -1237,13 +1316,14 @@ def answer_with_matches(
     candidates: int = DEFAULT_CANDIDATES,
     history: list[tuple[str, str]] | None = None,
     retrieval_question: str | None = None,
+    on_delta=None,
 ) -> tuple[str, list[dict]]:
     started = time.monotonic()
     search_question = retrieval_question or question
     matches = search_con(con, search_question, limit, filters, mode, candidates)
     if not matches:
         raise SystemExit(no_match_message(con, filters))
-    answer = chat(question, matches, history)
+    answer = chat(question, matches, history, on_delta)
     log_query(
         con,
         question,
@@ -1256,6 +1336,14 @@ def answer_with_matches(
         search_question,
     )
     return answer, matches
+
+
+def stream_printer():
+    """An ``on_delta`` callback that writes tokens to stdout as they arrive."""
+    def on_delta(text: str):
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    return on_delta
 
 
 def print_markdown(text: str):
@@ -1328,6 +1416,7 @@ def chat_loop(
             continue
         if question in {"/exit", "/quit", ":q", "exit", "quit"}:
             break
+        on_delta = stream_printer() if stream_enabled() else None
         # A transient relay error (429/5xx) or a filter that matches nothing
         # raises SystemExit inside answer_with_matches. Catch it so one bad turn
         # does not kill the session and lose the conversation history.
@@ -1341,11 +1430,17 @@ def chat_loop(
                 candidates,
                 history,
                 conversation_query(history, question),
+                on_delta=on_delta,
             )
         except (SystemExit, Exception) as exc:
+            if on_delta:
+                print()  # end any partially streamed line
             print(f"Error: {exc}")
             continue
-        print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
+        if on_delta:
+            print(f"\n\n{sources_markdown(matches)}")
+        else:
+            print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
         history.append((question, answer))
 
 
@@ -1939,6 +2034,22 @@ def selftest():
         assert is_retryable_error(urllib.error.HTTPError("u", 429, "slow", {}, None))
         assert not is_retryable_error(urllib.error.HTTPError("u", 404, "gone", {}, None))
         assert not is_retryable_error(urllib.error.URLError(ssl.SSLCertVerificationError()))
+        # P3-2: SSE delta parsing and the RAG_STREAM toggle.
+        assert sse_content('data: {"choices":[{"delta":{"content":"Hel"}}]}') == "Hel"
+        assert sse_content('data: {"choices":[{"delta":{"content":"lo"}}]}') == "lo"
+        assert sse_content("data: [DONE]") is None
+        assert sse_content(": keepalive comment") is None
+        assert sse_content('data: {"choices":[{"delta":{"role":"assistant"}}]}') is None
+        assert sse_content("data: not json") is None
+        # Reassembling deltas reconstructs the full message.
+        events = [
+            'data: {"choices":[{"delta":{"content":"Bin"}}]}',
+            'data: {"choices":[{"delta":{"content":"ary"}}]}',
+            "data: [DONE]",
+        ]
+        assert "".join(d for d in map(sse_content, events) if d) == "Binary"
+        assert _truthy("1") and _truthy("true") and _truthy("yes") and _truthy("on")
+        assert not _truthy("0") and not _truthy("false") and not _truthy("") and not _truthy("off")
 
 
 def main():
@@ -2014,6 +2125,7 @@ def main():
             f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
         )
     elif args.cmd == "ask":
+        on_delta = stream_printer() if stream_enabled() else None
         answer, matches = ask(
             args.db,
             " ".join(args.question),
@@ -2021,8 +2133,12 @@ def main():
             cli_filters(args),
             args.search,
             args.candidates,
+            on_delta=on_delta,
         )
-        print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
+        if on_delta:
+            print(f"\n\n{sources_markdown(matches)}")
+        else:
+            print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
     elif args.cmd == "chat":
         chat_loop(
             args.db,

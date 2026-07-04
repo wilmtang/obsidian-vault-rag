@@ -627,6 +627,14 @@ That instruction does not make hallucination impossible. It just makes the
 failure mode visible: if retrieval picked bad chunks, the answer should either
 cite irrelevant context or say there is not enough context.
 
+By default the request is sent with `stream: true` and the answer is printed
+token by token as it arrives (the felt latency in `chat` is much lower this way).
+The `## Sources` footer prints once the stream finishes. Set `RAG_STREAM=0` to
+disable streaming and buffer the whole answer instead — that path also renders
+the answer through `glow` on a terminal, which streaming cannot. On the rare
+local-CA `curl` fallback the answer is fetched in one buffered request and
+emitted at once. The full answer is stored in `queries.answer` either way.
+
 ## Chat Mode
 
 `ask` is one-shot. `chat` is an interactive REPL for follow-up questions:
@@ -789,6 +797,17 @@ Exclude extra folders from indexing (dot-directories are always skipped):
 RAG_EXCLUDE=Template,Archive python rag.py index
 ```
 
+Stream answers token by token (default on); set to `0` to buffer and render with
+`glow`:
+
+```bash
+RAG_STREAM=0 python rag.py ask "question"
+```
+
+Retrieval-tuning knobs (see Reranking) also read from the environment:
+`RAG_RERANK_FS_WEIGHT`, `RAG_RERANK_RECENCY_WEIGHT`, `RAG_LINK_SEED`,
+`RAG_LINK_BOOST`, `RAG_CANDIDATES`.
+
 The RAG repo does not read credentials from `~/Dev/gemini-vertex-relay`.
 
 ## Python And sqlite-vec
@@ -905,15 +924,14 @@ Current deliberate limits:
 2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
    `tags:`, and outbound `[[wikilinks]]` are parsed; backlinks (the reverse
    direction) and embeds are not.
-3. No streaming output.
-4. No watcher.
-5. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
+3. No watcher.
+4. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The next useful upgrade is probably streaming answers, or a content-hash chunk id
-so a forced reindex can preserve embeddings for unchanged text.
+The next useful upgrade is probably a small MCP server exposing `search`, so
+other agents can query the vault directly.
 
 ## Debugging Bad Answers
 

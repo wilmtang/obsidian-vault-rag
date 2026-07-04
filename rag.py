@@ -903,32 +903,11 @@ def ask(
     filters: dict | None = None,
     mode: str = "hybrid",
     candidates: int = DEFAULT_CANDIDATES,
-) -> str:
+) -> tuple[str, list[dict]]:
+    """Answer a one-shot question and return both the answer and its sources so
+    the caller can print citations (the [1]/[2] the answer refers to)."""
     con = connect(db)
-    return answer_question(con, question, limit, filters, mode, candidates)
-
-
-def answer_question(
-    con: sqlite3.Connection,
-    question: str,
-    limit: int,
-    filters: dict | None = None,
-    mode: str = "hybrid",
-    candidates: int = DEFAULT_CANDIDATES,
-    history: list[tuple[str, str]] | None = None,
-    retrieval_question: str | None = None,
-) -> str:
-    answer, _ = answer_with_matches(
-        con,
-        question,
-        limit,
-        filters,
-        mode,
-        candidates,
-        history,
-        retrieval_question,
-    )
-    return answer
+    return answer_with_matches(con, question, limit, filters, mode, candidates)
 
 
 def answer_with_matches(
@@ -1339,16 +1318,15 @@ def main():
             f"rebuilt {vec_rows} sqlite-vec rows, {count} chunks in {args.db}"
         )
     elif args.cmd == "ask":
-        print(
-            ask(
-                args.db,
-                " ".join(args.question),
-                args.limit,
-                cli_filters(args),
-                args.search,
-                args.candidates,
-            )
+        answer, matches = ask(
+            args.db,
+            " ".join(args.question),
+            args.limit,
+            cli_filters(args),
+            args.search,
+            args.candidates,
         )
+        print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
     elif args.cmd == "chat":
         chat_loop(
             args.db,

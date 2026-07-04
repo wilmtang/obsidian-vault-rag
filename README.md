@@ -39,10 +39,13 @@ stores each chunk vector in the same database.
 
 `ask` embeds the user question, retrieves the nearest stored chunk vectors from
 SQLite, sends only those chunks plus the question to the Gemini Vertex Relay,
-and prints the model answer.
+and prints the model answer followed by a `## Sources` footer that resolves each
+`[n]` citation to its `path:start-end` (and heading).
 
 The model is instructed to answer only from the provided context and cite chunks
-like `[1]`, `[2]`, etc.
+like `[1]`, `[2]`, etc. Printing the sources under the answer means those
+citations resolve to real notes instead of dangling — the same footer `chat`
+prints.
 
 ## System Design
 

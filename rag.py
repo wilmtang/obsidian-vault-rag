@@ -261,6 +261,17 @@ def markdown_chunks(path: Path, rel: str):
         yield from flush(len(lines))
 
 
+def excluded_dirs() -> set[str]:
+    """Folder names to skip when indexing, from RAG_EXCLUDE (comma-separated)."""
+    return {d.strip() for d in os.environ.get("RAG_EXCLUDE", "").split(",") if d.strip()}
+
+
+def is_hidden_or_excluded(rel: Path, exclude: set[str]) -> bool:
+    """True if any path component is a dot-directory (``.obsidian``, ``.trash``,
+    ``.git``) or an explicitly excluded folder name."""
+    return any(part.startswith(".") or part in exclude for part in rel.parts)
+
+
 def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
     """Refresh chunks and embeddings, touching only changed or missing rows.
 
@@ -271,9 +282,15 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
     con = connect(db)
     seen = set()
     changed = 0
+    exclude = excluded_dirs()
 
     for path in sorted(vault.rglob("*.md")):
-        rel = path.relative_to(vault).as_posix()
+        rel_path = path.relative_to(vault)
+        # rglob descends into dot-directories; skip .obsidian, .trash, .git, and
+        # any RAG_EXCLUDE folder so deleted/config notes never answer questions.
+        if is_hidden_or_excluded(rel_path, exclude):
+            continue
+        rel = rel_path.as_posix()
         seen.add(rel)
         text = path.read_text(encoding="utf-8", errors="replace")
         h = sha256(text)
@@ -1156,6 +1173,21 @@ def selftest():
         assert "shell comment" in fenced_chunks[0]["text"]
         assert not is_heading("#include <stdio.h>")
         assert is_heading("## Real Heading")
+        # Hidden/excluded directories are skipped by the index scan (P0-2).
+        (root / ".trash").mkdir()
+        (root / ".trash" / "deleted.md").write_text("# Deleted\nold\n", encoding="utf-8")
+        (root / "Notes").mkdir()
+        (root / "Notes" / "keep.md").write_text("# Keep\nreal\n", encoding="utf-8")
+        scanned = [
+            p.relative_to(root).as_posix()
+            for p in sorted(root.rglob("*.md"))
+            if not is_hidden_or_excluded(p.relative_to(root), set())
+        ]
+        assert "Notes/keep.md" in scanned
+        assert ".trash/deleted.md" not in scanned
+        assert is_hidden_or_excluded(Path(".obsidian/app.md"), set())
+        assert is_hidden_or_excluded(Path("Template/boilerplate.md"), {"Template"})
+        assert not is_hidden_or_excluded(Path("Notes/note.md"), {"Template"})
         con.execute(
             """
             INSERT INTO chunks

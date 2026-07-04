@@ -237,6 +237,16 @@ The indexer only reads Markdown:
 for path in sorted(vault.rglob("*.md")):
 ```
 
+`rglob` descends into dot-directories, so the scan skips any path with a
+component starting with `.` — `.obsidian`, `.git`, and Obsidian's `.trash`
+(where "move deleted files to vault trash" sends deleted notes). Without this a
+deleted note in `.trash/` would silently keep answering questions. Extra folders
+can be excluded by name with `RAG_EXCLUDE` (comma-separated):
+
+```bash
+RAG_EXCLUDE=Template,Archive python rag.py index
+```
+
 For each file:
 
 1. Compute `sha256(text)`.
@@ -629,6 +639,12 @@ Useful embedding batch knob:
 
 ```bash
 RAG_EMBED_BATCH=8 python rag.py index
+```
+
+Exclude extra folders from indexing (dot-directories are always skipped):
+
+```bash
+RAG_EXCLUDE=Template,Archive python rag.py index
 ```
 
 The RAG repo does not read credentials from `~/Dev/gemini-vertex-relay`.

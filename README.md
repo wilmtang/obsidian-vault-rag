@@ -603,12 +603,15 @@ rag> /exit
 Each turn runs the same retrieval and generation path as `ask` and prints the
 answer with the same `## Sources` footer. Two things differ:
 
-- **History-aware retrieval.** The retrieval query for a follow-up prepends the
-  last few questions, so "what is *its* complexity?" still retrieves binary-search
-  chunks. Use `/reset` to clear the history when you switch topics (otherwise
-  stale terms keep leaking into retrieval). The conversation is also passed to the
-  model, but only to resolve follow-up wording — answers still come only from the
-  freshly retrieved vault context.
+- **History-aware retrieval.** For a follow-up, the retrieval query prepends the
+  recent questions, so "what is *its* complexity?" still retrieves binary-search
+  chunks. A turn counts as a follow-up when it uses a referential pronoun
+  (it/its/that/…) or reuses a content term from the recent thread. A fresh,
+  self-contained question — no pronoun, no shared terms — retrieves on its own,
+  so a topic switch does not drag stale terms into retrieval before you
+  `/reset`. The conversation is also passed to the model, but only to resolve
+  follow-up wording — answers still come only from the freshly retrieved vault
+  context.
 - **Errors do not end the session.** A transient relay error (a 429, a 5xx, a
   timeout) or a filter that matches nothing prints an `Error:` line and returns
   you to the prompt with your history intact, instead of exiting.

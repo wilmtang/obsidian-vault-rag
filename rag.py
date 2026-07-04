@@ -997,9 +997,34 @@ def format_context(matches: list[dict]) -> str:
     )
 
 
+# Referential words that signal the question leans on the prior turn ("what is
+# its complexity?") rather than introducing a fresh topic.
+FOLLOWUP_PRONOUNS = {
+    "it", "its", "they", "them", "their", "theirs", "this", "that", "these",
+    "those", "he", "she", "his", "her", "hers", "one", "ones", "there",
+}
+
+
+def is_followup(question: str, prior_terms: set[str]) -> bool:
+    """A question continues the thread if it uses a referential pronoun or reuses
+    a content term from the recent questions; otherwise it is a fresh topic."""
+    words = set(re.findall(r"[a-z]+", question.lower()))
+    if words & FOLLOWUP_PRONOUNS:
+        return True
+    return bool(set(keyword_terms(question)) & prior_terms)
+
+
 def conversation_query(history: list[tuple[str, str]], question: str) -> str:
-    prior_questions = " ".join(q for q, _ in history[-3:])
-    return f"{prior_questions} {question}" if prior_questions else question
+    """Build the retrieval query for a chat turn. Prior questions are folded in
+    only for follow-ups; a topic switch retrieves on the current question alone so
+    stale terms do not drag until `/reset`."""
+    if not history:
+        return question
+    prior_questions = [q for q, _ in history[-3:]]
+    prior_terms = set().union(*(set(keyword_terms(q)) for q in prior_questions))
+    if is_followup(question, prior_terms):
+        return f"{' '.join(prior_questions)} {question}"
+    return question
 
 
 def chat_messages(
@@ -1521,9 +1546,20 @@ def selftest():
         ]
         assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
         history = [("what are my binary search notes?", "Binary search halves a sorted list.")]
+        # P2-5: a pronoun follow-up folds in the prior question for retrieval.
         assert conversation_query(history, "what is its complexity?") == (
             "what are my binary search notes? what is its complexity?"
         )
+        # A shared-term continuation also keeps the prior context.
+        assert conversation_query(history, "show me more binary search variants") == (
+            "what are my binary search notes? show me more binary search variants"
+        )
+        # A topic switch (no pronoun, no term overlap) retrieves on its own so
+        # stale terms do not leak in.
+        assert conversation_query(history, "how do I reload my zsh configuration?") == (
+            "how do I reload my zsh configuration?"
+        )
+        assert conversation_query([], "first question") == "first question"
         messages = chat_messages(
             "what is its complexity?",
             [

@@ -627,7 +627,8 @@ python rag.py logs --id 42
 
 ## Retrieval Evals
 
-The repo has a tiny retrieval regression set in `evals/questions.jsonl`:
+The repo has a retrieval regression set in `evals/questions.jsonl` — about two
+dozen real questions spanning every note in the vault:
 
 ```json
 {"question":"what are my notes about binary search implementation details?","expected_paths":["Algorithms.md"]}
@@ -637,13 +638,28 @@ Run it with:
 
 ```bash
 python rag.py eval --limit 6
+python rag.py eval --limit 6 --compare   # hybrid vs vector vs keyword
 ```
 
-Each eval embeds the question, runs the same retrieval path as `ask`, and passes
-only if at least one expected path or chunk id appears in the top results. It
-does not call the chat model. That is deliberate: this eval answers the first
-system-design question, "did retrieval surface the evidence?" If retrieval
-fails, answer generation cannot recover reliably.
+Each eval embeds the question, runs the same retrieval path as `ask`, and records
+the rank of the first match whose path or chunk id is expected. It does not call
+the chat model. That is deliberate: this eval answers the first system-design
+question, "did retrieval surface the evidence?" If retrieval fails, answer
+generation cannot recover reliably.
+
+Two metrics are reported:
+
+```text
+hit-rate@k   fraction of questions whose expected note appears in the top k
+MRR          mean of 1/rank of the first expected hit (0 when it is missed)
+```
+
+`hit-rate@k` answers "was the evidence retrieved at all?"; MRR answers "was it
+ranked near the top?" A change that only reshuffles winners moves MRR without
+moving hit-rate, so the two together tell whether a chunking or reranker change
+actually helped. `--compare` scores all three retrieval modes in one pass so the
+numbers sit side by side. `eval` reports metrics and exits 0; compare the numbers
+across a change rather than relying on an all-or-nothing pass.
 
 The JSONL format is intentionally small:
 
@@ -654,11 +670,10 @@ expected_chunk_ids    optional exact chunk ids when path-level matching is weak
 ```
 
 This gives a baseline before changing chunking, embeddings, hybrid search, or
-reranking. A larger system would add more cases, track per-case latency, and
-separate "must retrieve this exact note" from "any of these notes are
-acceptable." The local version starts with the part that catches the most
-expensive mistake: changing retrieval and not noticing that known questions no
-longer find known notes.
+reranking. Every retrieval-quality change should hold or improve these numbers.
+The local version starts with the part that catches the most expensive mistake:
+changing retrieval and not noticing that known questions no longer find known
+notes.
 
 ## Config And Secrets
 

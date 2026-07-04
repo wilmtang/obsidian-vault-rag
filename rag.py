@@ -143,6 +143,15 @@ def connect(db: Path) -> sqlite3.Connection:
         )
         """
     )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS links (
+          src_path TEXT NOT NULL,
+          target TEXT NOT NULL
+        )
+        """
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS links_src ON links(src_path)")
     query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
     if "candidate_n" not in query_cols:
         con.execute("ALTER TABLE queries ADD COLUMN candidate_n INTEGER")
@@ -346,6 +355,12 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
         seen.add(rel)
         text = path.read_text(encoding="utf-8", errors="replace")
         h = sha256(text)
+        # Refresh wikilinks every run. The text is already read for hashing, so this
+        # is free and keeps the links table current even for hash-skipped files (so
+        # a new links table backfills on the next plain index, no re-embed needed).
+        con.execute("DELETE FROM links WHERE src_path = ?", (rel,))
+        for target in extract_wikilinks(text):
+            con.execute("INSERT INTO links (src_path, target) VALUES (?, ?)", (rel, target))
         old = con.execute("SELECT hash FROM files WHERE path = ?", (rel,)).fetchone()
         if old and old[0] == h and not force:
             continue
@@ -391,6 +406,7 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
     for rel in old_paths - seen:
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         con.execute("DELETE FROM files WHERE path = ?", (rel,))
+        con.execute("DELETE FROM links WHERE src_path = ?", (rel,))
 
     backfill_chunk_metadata(con, vault)
     rebuild_fts(con)
@@ -426,13 +442,15 @@ def search_con(
     candidate_limit = max(limit, candidates)
     if mode == "vector":
         matches = vec_search(con, qvec, candidate_limit, filters)
-        return rerank_matches(question, matches, limit)
-    if mode == "keyword":
+    elif mode == "keyword":
         matches = fts_search(con, question, candidate_limit, filters)
-        return rerank_matches(question, matches, limit)
-    if mode != "hybrid":
+    elif mode == "hybrid":
+        matches = hybrid_search(con, question, qvec, candidate_limit, filters)
+    else:
         raise SystemExit(f"Unknown search mode: {mode}")
-    matches = hybrid_search(con, question, qvec, candidate_limit, filters)
+    # Neighbor boost: chunks linked from the top first-stage matches get a small
+    # rerank bump and a `link` provenance tag.
+    matches = apply_link_boost(con, matches)
     return rerank_matches(question, matches, limit)
 
 
@@ -563,6 +581,19 @@ def extract_tags(text: str) -> list[str]:
     # code blocks are not harvested as Obsidian tags.
     cleaned = strip_code_fences(text)
     return sorted(set(re.findall(r"(?<![\w`])#([A-Za-z][A-Za-z0-9_/-]*)", cleaned)))
+
+
+def extract_wikilinks(text: str) -> list[str]:
+    """Extract Obsidian ``[[Target]]`` / ``[[Target|alias]]`` / ``[[Target#heading]]``
+    link targets. Code fences are stripped first, and array-literal false positives
+    (``[[1,3]]``, ``[[r0, c0]]``) are dropped by requiring a letter and no comma."""
+    cleaned = strip_code_fences(text)
+    targets = []
+    for raw in re.findall(r"\[\[([^\]]+)\]\]", cleaned):
+        target = raw.split("|", 1)[0].split("#", 1)[0].strip()
+        if target and "," not in target and re.search(r"[A-Za-z]", target):
+            targets.append(target)
+    return sorted(set(targets))
 
 
 def encode_tags(tags: list[str]) -> str:
@@ -708,6 +739,48 @@ RERANK_FS_WEIGHT = float(os.environ.get("RAG_RERANK_FS_WEIGHT", "1.5"))
 # is the largest value that holds the P2-1 eval MRR across all modes; 0.03+ starts
 # reshuffling relevant vector matches.
 RERANK_RECENCY_WEIGHT = float(os.environ.get("RAG_RERANK_RECENCY_WEIGHT", "0.02"))
+# Neighbor boost: how many top first-stage matches seed the wikilink expansion,
+# and the rerank bonus for a pool chunk linked from one of those seeds.
+LINK_SEED = int(os.environ.get("RAG_LINK_SEED", "5"))
+LINK_BOOST = float(os.environ.get("RAG_LINK_BOOST", "0.15"))
+
+
+def resolve_links(con: sqlite3.Connection, seed_paths: list[str]) -> set[str]:
+    """Resolve the wikilink targets of the seed notes to indexed note paths,
+    Obsidian-style by filename stem. Self-links are excluded — a neighbor boost is
+    for *other* notes a strong match points at."""
+    seeds = list(dict.fromkeys(seed_paths))
+    if not seeds:
+        return set()
+    placeholders = ",".join("?" * len(seeds))
+    rows = con.execute(
+        f"SELECT DISTINCT src_path, target FROM links WHERE src_path IN ({placeholders})", seeds
+    ).fetchall()
+    if not rows:
+        return set()
+    stem_to_path: dict[str, str] = {}
+    for path, filename in con.execute("SELECT DISTINCT path, filename FROM chunks"):
+        stem = (filename or path).rsplit(".md", 1)[0].lower()
+        stem_to_path.setdefault(stem, path)
+    resolved = set()
+    for src_path, target in rows:
+        path = stem_to_path.get(target.rsplit("/", 1)[-1].lower())
+        if path and path != src_path:  # skip a note linking to itself, not links to other seeds
+            resolved.add(path)
+    return resolved
+
+
+def apply_link_boost(con: sqlite3.Connection, matches: list[dict], seed: int = LINK_SEED) -> list[dict]:
+    """Tag pool chunks that belong to a note linked from one of the top ``seed``
+    first-stage matches, so the reranker can give them a small neighbor boost and
+    the ``source`` recorded in ``query_matches`` shows the link provenance."""
+    if not matches:
+        return matches
+    linked = resolve_links(con, [m["path"] for m in matches[:seed]])
+    for match in matches:
+        if match["path"] in linked and "link" not in match.get("source", ""):
+            match["source"] = f"{match.get('source', '')}+link"
+    return matches
 
 
 def minmax_norm(values: list[float]) -> list[float]:
@@ -740,7 +813,11 @@ def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]
         )
         overlap = len(terms & hay_words) / len(terms)
         title_overlap = len(terms & title_words) / len(terms)
-        source_agreement = 0.1 if "+" in match.get("source", "") else 0.0
+        source = match.get("source", "")
+        # "+" marks agreement between vector and keyword; guard against the "+link"
+        # tag counting as retrieval-source agreement on its own.
+        source_agreement = 0.1 if "+" in source.replace("+link", "") else 0.0
+        link_boost = LINK_BOOST if "link" in source else 0.0
         match = {**match, "first_stage_score": match.get("score")}
         match["score"] = (
             RERANK_FS_WEIGHT * fs_norm[i]
@@ -748,6 +825,7 @@ def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]
             + 0.25 * title_overlap
             + source_agreement
             + RERANK_RECENCY_WEIGHT * recency_norm[i]
+            + link_boost
         )
         reranked.append(match)
     return sorted(reranked, key=lambda match: match["score"], reverse=True)[:limit]
@@ -1673,6 +1751,37 @@ def selftest():
         # old is rank 1 (fs_norm 1.0, recency_norm 0.0); new is rank 2 (fs 0.0, recency 1.0).
         assert abs(scored["old"] - (RERANK_FS_WEIGHT + 1.0)) < 1e-9
         assert abs(scored["new"] - (1.0 + RERANK_RECENCY_WEIGHT)) < 1e-9
+        # P2-4: wikilink extraction, resolution, and neighbor boost.
+        assert extract_wikilinks(
+            "See [[Graphs]] and [[Trees|tree notes]] and [[CodingProblems#Heading]]."
+        ) == ["Graphs", "CodingProblems", "Trees"]
+        # Comma-bearing array literals are dropped; fenced code is stripped first.
+        assert extract_wikilinks("[[Graphs]] and [[1, 2]] and [[r0, c0]]") == ["Graphs"]
+        assert extract_wikilinks("```\n[[1,3]]\n```\n[[Trees]]") == ["Trees"]
+        con.execute(
+            """
+            INSERT INTO chunks
+              (id, path, heading, start_line, end_line, text,
+               folder, filename, tags, modified_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("Graphs.md:1", "Graphs.md", "Graphs", 1, 2, "BFS uses a queue.", "", "Graphs.md", "[]", 0),
+        )
+        con.execute("INSERT INTO links (src_path, target) VALUES (?, ?)", ("Algorithms.md", "Graphs"))
+        con.execute("INSERT INTO links (src_path, target) VALUES (?, ?)", ("Algorithms.md", "Algorithms"))
+        # 'Graphs' resolves to Graphs.md; the 'Algorithms' self-link is excluded.
+        assert resolve_links(con, ["Algorithms.md"]) == {"Graphs.md"}
+        boosted = apply_link_boost(
+            con,
+            [
+                {"path": "Algorithms.md", "source": "vector"},
+                {"path": "Graphs.md", "source": "keyword"},
+            ],
+            seed=1,
+        )
+        assert "link" in boosted[1]["source"] and "link" not in boosted[0]["source"]
+        # The reranker turns the link tag into a bounded score bump.
+        assert LINK_BOOST > 0
         # P1-1a: --path is case-insensitive, like SQL LIKE, so a lowercase pattern
         # still matches a capitalized note name.
         assert like("Algorithms.md", "algorithm%")

@@ -94,7 +94,7 @@ changes are the wrong fix.
 
 ## Data Model
 
-SQLite has four ordinary tables:
+SQLite has five ordinary tables:
 
 ```sql
 CREATE TABLE files (
@@ -143,6 +143,11 @@ CREATE TABLE query_matches (
   score REAL,
   source TEXT,
   PRIMARY KEY (query_id, rank)
+);
+
+CREATE TABLE links (
+  src_path TEXT NOT NULL,   -- note that contains the [[wikilink]]
+  target TEXT NOT NULL      -- raw link target (a note name, alias/heading stripped)
 );
 ```
 
@@ -225,6 +230,13 @@ loose log files.
 support exact narrowing before the answer is generated. The vector embedding can
 decide that two chunks have similar meaning; metadata decides whether a chunk is
 from the requested folder, path pattern, or tag.
+
+`links` is the `[[wikilink]]` graph. At index time each note's outbound links are
+extracted (code fences stripped, array-literal false positives like `[[1,3]]`
+dropped) and stored as `(src_path, target)`. It is refreshed on every `index`
+run — the file text is already read for hashing, so this is free and a new
+`links` table backfills without re-embedding. It drives the neighbor boost in
+retrieval (see Reranking).
 
 ## Indexing
 
@@ -435,6 +447,7 @@ question
   -> vector search top candidates from vec_chunks
   -> keyword search top candidates from chunk_fts
   -> merge by reciprocal-rank score
+  -> tag candidates linked from the top matches (wikilink neighbor boost)
   -> rerank candidates using question-term evidence
   -> send final top --limit chunks to the LLM
 ```
@@ -463,6 +476,7 @@ first-stage rank score  (min-max normalized to 0-1 across the candidate pool)
 question-term overlap in path + heading + text  (whole-word, not substring)
 extra title/path overlap
 small boost when vector and keyword search both found the same chunk
+neighbor boost for chunks linked from a top match (RAG_LINK_BOOST, default 0.15)
 tiny recency tiebreak from modified_at (RAG_RERANK_RECENCY_WEIGHT, default 0.02)
 ```
 
@@ -482,6 +496,12 @@ details matter:
   overrides the first stage wholesale.
 - **Whole-word matching.** Overlap counts query *tokens* present in the
   candidate, not substrings, so "search" no longer matches "research".
+- **Neighbor boost.** The top few first-stage matches (`RAG_LINK_SEED`, default
+  5) seed a `[[wikilink]]` expansion: any pool chunk from a note those seeds link
+  to gets a small bump (`RAG_LINK_BOOST`, default `0.15`) and its retrieval
+  `source` is tagged `link` (so `query_matches` shows `vector+keyword+link`). A
+  note linking to itself is skipped. This surfaces a note that a strong match
+  explicitly points at even when its own first-stage score was middling.
 
 That score replaces the raw first-stage score before logging and context
 packing. The original merge score is kept as `first_stage_score` in memory while
@@ -872,8 +892,9 @@ That tests:
 Current deliberate limits:
 
 1. No OCR for PNGs.
-2. Partial Obsidian parsing: inline `#tags` (fence-aware) and YAML frontmatter
-   `tags:` are extracted, but backlinks and `[[wikilinks]]` are not yet parsed.
+2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
+   `tags:`, and outbound `[[wikilinks]]` are parsed; backlinks (the reverse
+   direction) and embeds are not.
 3. No streaming output.
 4. No watcher.
 5. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
@@ -881,8 +902,8 @@ Current deliberate limits:
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The next useful upgrade is probably parsing `[[wikilinks]]` into a structured
-links table for neighbor-aware retrieval.
+The next useful upgrade is probably streaming answers, or a content-hash chunk id
+so a forced reindex can preserve embeddings for unchanged text.
 
 ## Debugging Bad Answers
 

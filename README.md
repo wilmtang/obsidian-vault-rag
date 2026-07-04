@@ -185,14 +185,19 @@ modified_at: 1770000000
 embedding:  [0.0123, -0.0456, ...]
 ```
 
-The chunk id is currently:
+The chunk id is a content hash:
 
 ```text
-{relative_path}:{chunk_number}
+sha256(path + heading + text)[:16]
 ```
 
-That is enough for this vault. If the database needed stable chunk ids across
-heading edits, the next step would be content-hash ids.
+Because the id depends only on the path, heading, and text, a chunk keeps its id
+when unrelated parts of the note change. Two consequences: `query_matches` and
+eval `expected_chunk_ids` stay meaningful across edits, and a re-chunk (including
+`index --force`) can reuse the stored embedding for every chunk whose text did
+not change, so a forced reindex only re-embeds genuinely changed chunks. Two
+byte-identical sections under the same heading hash to one id; the duplicate is
+dropped, which also deduplicates repeated boilerplate.
 
 `embedding` is stored as JSON text. That is not the most compact format, but it
 keeps the first version inspectable with plain SQLite and Python. The current
@@ -273,10 +278,13 @@ For each file:
 1. Compute `sha256(text)`.
 2. Compare it with the previous hash in `files`.
 3. If unchanged, skip the file.
-4. If changed, delete that file's old chunks.
-5. Re-split and insert fresh chunks with empty embeddings.
+4. If changed, delete that file's old chunks (after snapshotting their
+   embeddings by content hash).
+5. Re-split and insert fresh chunks, reusing the stored embedding for any chunk
+   whose text is unchanged and leaving the rest empty.
 6. Delete database rows for Markdown files that no longer exist.
-7. Embed any chunk whose vector is missing or whose `embedding_model` is stale.
+7. Embed any chunk whose vector is still missing or whose `embedding_model` is
+   stale.
 8. Rebuild `vec_chunks` from the stored embeddings.
 
 This gives cheap consistency without filesystem watchers. Re-running `index` is
@@ -290,9 +298,11 @@ same, so the stale chunks would survive. Force a full re-chunk and re-embed with
 python rag.py index --force
 ```
 
-`--force` ignores the stored hashes, re-chunks every note, and backfills
-embeddings for the new chunk text. A plain `index` run afterwards reports
-`0 changed files` again.
+`--force` ignores the stored hashes and re-chunks every note. Because chunk ids
+are content hashes, it reuses the stored embedding for every chunk whose text is
+unchanged and only re-embeds chunks that actually changed — so a forced reindex
+after a chunking tweak is cheap, not a full re-embed. A plain `index` run
+afterwards reports `0 changed files` again.
 
 The main invariant is:
 
@@ -840,8 +850,8 @@ python rag.py index
 ```
 
 Run it after editing notes. Because indexing is hash-based, unchanged files are
-skipped. In the current vault, a clean re-run reports `0 changed files`,
-`0 embedded chunks`, and `1946 sqlite-vec rows` rebuilt.
+skipped, so a clean re-run reports `0 changed files`, `0 embedded chunks`, and
+rebuilds one `sqlite-vec` row per chunk.
 
 After a change to the chunking logic itself, re-run with `--force` so unchanged
 files are re-chunked instead of skipped:

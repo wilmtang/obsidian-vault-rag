@@ -58,6 +58,14 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def chunk_id(path: str, heading: str, text: str) -> str:
+    """Content-addressed chunk id. Because it hashes only path + heading + text, a
+    chunk keeps its id when unrelated parts of the note change, so query_matches
+    and eval ``expected_chunk_ids`` stay meaningful and a forced reindex can reuse
+    the stored embedding for any chunk whose text did not change."""
+    return sha256("\n".join([path, heading or "", text]))[:16]
+
+
 def connect(db: Path) -> sqlite3.Connection:
     """Open the DB and create the tiny schema if this is the first run."""
     con = sqlite3.connect(db)
@@ -273,20 +281,18 @@ def markdown_chunks(path: Path, rel: str):
     heading = ""
     buf = []
     start = body_start
-    n = 0
     in_fence = False
     fence_marker = ""
 
     def flush(end_line: int):
-        nonlocal buf, start, n
+        nonlocal buf, start
         text = "\n".join(buf).strip()
         if not text:
             buf = []
             return
         for piece, s, e in split_long(text, start):
-            n += 1
             yield {
-                "id": f"{rel}:{n}",
+                "id": chunk_id(rel, heading, piece),
                 "path": rel,
                 "heading": heading,
                 "start_line": s,
@@ -369,18 +375,38 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
         # Frontmatter tags are note-level: attach them to every chunk of the file
         # so `--tag` can find notes tagged only in their YAML header.
         fm_tags = frontmatter_tags(split_frontmatter(text.splitlines())[0])
+        # Snapshot existing embeddings keyed by the content-hash the chunk *would*
+        # get, recomputed from the stored heading+text. Keying by content (not the
+        # stored id) means unchanged chunks keep their vector across a re-chunk even
+        # during the one-time migration off positional ids; only chunks whose text
+        # actually changed fall through to embed_pending_chunks.
+        prior_embeddings = {
+            chunk_id(rel, row[0] or "", row[1]): row[2]
+            for row in con.execute(
+                "SELECT heading, text, embedding FROM chunks WHERE path = ? "
+                "AND embedding IS NOT NULL AND embedding_model = ?",
+                (rel, EMBED_MODEL),
+            )
+        }
         # Delete and reinsert per file. That is simpler than diffing chunks and
         # cheap for this vault size.
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+        inserted_ids: set[str] = set()
         for chunk in markdown_chunks(path, rel):
+            # Two byte-identical sections under the same heading hash to one id;
+            # keep the first and skip the redundant duplicate.
+            if chunk["id"] in inserted_ids:
+                continue
+            inserted_ids.add(chunk["id"])
             inline = extract_tags("\n".join([chunk["heading"], chunk["text"]]))
             tags = encode_tags(sorted(set(inline) | set(fm_tags)))
+            reused = prior_embeddings.get(chunk["id"])
             con.execute(
                 """
                 INSERT INTO chunks
                   (id, path, heading, start_line, end_line, text,
-                   folder, filename, tags, modified_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   folder, filename, tags, modified_at, embedding, embedding_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chunk["id"],
@@ -393,6 +419,8 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
                     meta["filename"],
                     tags,
                     meta["modified_at"],
+                    reused,
+                    EMBED_MODEL if reused else None,
                 ),
             )
         con.execute(
@@ -1586,6 +1614,26 @@ def selftest():
         assert split_frontmatter(["no frontmatter here"]) == ([], 1)
         # An unterminated block is treated as ordinary content, not eaten.
         assert split_frontmatter(["---", "title: x", "body"]) == ([], 1)
+        # P3-1: content-hash chunk ids are deterministic and depend on all three
+        # of path, heading, and text.
+        cid = chunk_id("A.md", "Search", "Binary search halves a list.")
+        assert cid == chunk_id("A.md", "Search", "Binary search halves a list.")
+        assert len(cid) == 16
+        assert cid != chunk_id("A.md", "Graphs", "Binary search halves a list.")
+        assert cid != chunk_id("B.md", "Search", "Binary search halves a list.")
+        assert cid != chunk_id("A.md", "Search", "Binary search halves a sorted list.")
+        # The id follows content, not position: adding a section above leaves the
+        # unchanged sections' ids intact (so their embeddings survive a re-chunk).
+        stable = root / "Stable.md"
+        stable.write_text("# One\nAlpha content.\n\n# Two\nBeta content.\n", encoding="utf-8")
+        before = {c["heading"]: c["id"] for c in markdown_chunks(stable, "Stable.md")}
+        stable.write_text(
+            "# Zero\nNew top section.\n\n# One\nAlpha content.\n\n# Two\nBeta content.\n",
+            encoding="utf-8",
+        )
+        after = {c["heading"]: c["id"] for c in markdown_chunks(stable, "Stable.md")}
+        assert before["One"] == after["One"] and before["Two"] == after["Two"]
+        assert "Zero" in after
         # Hidden/excluded directories are skipped by the index scan (P0-2).
         (root / ".trash").mkdir()
         (root / ".trash" / "deleted.md").write_text("# Deleted\nold\n", encoding="utf-8")

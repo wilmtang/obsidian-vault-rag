@@ -720,23 +720,34 @@ def post_json(url: str, api_key: str, payload: dict) -> dict:
             raise
 
     # ponytail: Apple Python may lack a CA bundle; curl uses macOS trust.
-    run = subprocess.run(
-        [
-            "curl",
-            "-sS",
-            "--fail-with-body",
-            url,
-            "-H",
-            f"Authorization: Bearer {api_key}",
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-        ],
-        input=body,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    # Pass the bearer token through a mode-600 temp file (`-H @file`) rather than
+    # argv, so the secret is not visible to `ps` while the request runs.
+    header_file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".hdr", delete=False
     )
+    try:
+        os.chmod(header_file.name, 0o600)
+        header_file.write(f"Authorization: Bearer {api_key}\n")
+        header_file.close()
+        run = subprocess.run(
+            [
+                "curl",
+                "-sS",
+                "--fail-with-body",
+                url,
+                "-H",
+                f"@{header_file.name}",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+            ],
+            input=body,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    finally:
+        os.unlink(header_file.name)
     if run.returncode:
         raise SystemExit(run.stderr.decode("utf-8", errors="replace") or run.stdout[:500])
     return json.loads(run.stdout)

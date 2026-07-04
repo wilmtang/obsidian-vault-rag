@@ -729,11 +729,14 @@ you are using the wrong Python for sqlite-vec.
 ## TLS Fallback
 
 Python HTTPS can fail on macOS when the selected Python installation does not
-have a usable CA bundle. The script first tries `urllib` with `certifi` if
-available. If certificate verification fails specifically because of that CA
-bundle issue, it falls back to `curl`, which uses macOS trust.
+have a usable CA bundle. To make the primary path reliable, `certifi` is a
+pinned dependency in `requirements.txt`; the script builds its TLS context from
+`certifi.where()`. If certificate verification still fails specifically because
+of that CA bundle issue, it falls back to `curl`, which uses macOS trust.
 
-It does not disable TLS verification.
+The curl fallback passes the bearer token through a mode-600 temp file
+(`-H @file`) rather than the command line, so the secret never appears in `ps`
+output. It does not disable TLS verification.
 
 ## Update Flow
 

@@ -206,12 +206,63 @@ def strip_code_fences(text: str) -> str:
     return "\n".join(out)
 
 
+def split_frontmatter(lines: list[str]) -> tuple[list[str], int]:
+    """If the note opens with a YAML ``---`` block, return its inner lines and the
+    1-based line number where the body begins (so citations still point at real
+    file lines). No/unterminated frontmatter returns ``([], 1)``."""
+    if not lines or lines[0].strip() != "---":
+        return [], 1
+    for i in range(1, len(lines)):
+        if lines[i].strip() in ("---", "..."):
+            return lines[1:i], i + 2
+    return [], 1
+
+
+def clean_tag(raw: str) -> str:
+    """Normalize one frontmatter tag value: drop quotes, a leading ``#``, spaces."""
+    return raw.strip().strip("\"'").lstrip("#").strip()
+
+
+def frontmatter_tags(fm_lines: list[str]) -> list[str]:
+    """Parse ``tags:`` from a YAML frontmatter block, stdlib only. Supports a flow
+    list (``tags: [a, b]``), a block list (``tags:`` then indented ``- a`` lines),
+    and a bare scalar (``tags: a``). Other keys' block lists are ignored."""
+    tags: list[str] = []
+    i = 0
+    while i < len(fm_lines):
+        stripped = fm_lines[i].strip()
+        if stripped.startswith("tags:"):
+            rest = stripped[len("tags:"):].strip()
+            if rest.startswith("["):
+                tags.extend(clean_tag(t) for t in rest.strip("[]").split(","))
+            elif rest:
+                tags.append(clean_tag(rest))
+            else:
+                j = i + 1
+                while j < len(fm_lines) and fm_lines[j].strip().startswith("- "):
+                    tags.append(clean_tag(fm_lines[j].strip()[2:]))
+                    j += 1
+                i = j - 1
+        i += 1
+    return sorted({t for t in tags if t})
+
+
+def strip_frontmatter(text: str) -> str:
+    """Return the note text with a leading YAML frontmatter block removed."""
+    lines = text.splitlines()
+    _, body_start = split_frontmatter(lines)
+    return "\n".join(lines[body_start - 1:]) if body_start > 1 else text
+
+
 def markdown_chunks(path: Path, rel: str):
     """Yield chunks with source metadata suitable for citation."""
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    # Drop a leading YAML frontmatter block so it does not pollute the first
+    # chunk's text (and embedding); citations still use real file line numbers.
+    _, body_start = split_frontmatter(lines)
     heading = ""
     buf = []
-    start = 1
+    start = body_start
     n = 0
     in_fence = False
     fence_marker = ""
@@ -235,7 +286,7 @@ def markdown_chunks(path: Path, rel: str):
         buf = []
         start = end_line + 1
 
-    for line_no, line in enumerate(lines, 1):
+    for line_no, line in enumerate(lines[body_start - 1:], body_start):
         token = fence_token(line)
         if in_fence:
             if token == fence_marker:
@@ -299,11 +350,15 @@ def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
             continue
 
         meta = chunk_metadata(rel, text, path.stat().st_mtime)
+        # Frontmatter tags are note-level: attach them to every chunk of the file
+        # so `--tag` can find notes tagged only in their YAML header.
+        fm_tags = frontmatter_tags(split_frontmatter(text.splitlines())[0])
         # Delete and reinsert per file. That is simpler than diffing chunks and
         # cheap for this vault size.
         con.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         for chunk in markdown_chunks(path, rel):
-            tags = encode_tags(extract_tags("\n".join([chunk["heading"], chunk["text"]])))
+            inline = extract_tags("\n".join([chunk["heading"], chunk["text"]]))
+            tags = encode_tags(sorted(set(inline) | set(fm_tags)))
             con.execute(
                 """
                 INSERT INTO chunks
@@ -501,10 +556,12 @@ def decode_tags(raw: str | None) -> list[str]:
 
 def chunk_metadata(rel: str, text: str, mtime: float) -> dict:
     folder, _, filename = rel.rpartition("/")
+    fm_lines, _ = split_frontmatter(text.splitlines())
+    tags = sorted(set(extract_tags(strip_frontmatter(text))) | set(frontmatter_tags(fm_lines)))
     return {
         "folder": folder,
         "filename": filename or rel,
-        "tags": encode_tags(extract_tags(text)),
+        "tags": encode_tags(tags),
         "modified_at": int(mtime),
     }
 
@@ -1361,6 +1418,40 @@ def selftest():
         assert "shell comment" in fenced_chunks[0]["text"]
         assert not is_heading("#include <stdio.h>")
         assert is_heading("## Real Heading")
+        # P2-3: a leading YAML frontmatter block is stripped from chunk text, its
+        # tags are parsed, and body citations keep real file line numbers.
+        fm_note = root / "Clip.md"
+        fm_note.write_text(
+            "---\n"
+            'title: "A Clip"\n'
+            "author:\n"
+            '  - "[[Someone]]"\n'
+            "tags:\n"
+            '  - "clippings"\n'
+            "  - reading\n"
+            "---\n"
+            "# Body Heading\n"
+            "The actual note content.\n",
+            encoding="utf-8",
+        )
+        fm_chunks = list(markdown_chunks(fm_note, "Clip.md"))
+        assert len(fm_chunks) == 1
+        assert fm_chunks[0]["heading"] == "Body Heading"
+        assert "title:" not in fm_chunks[0]["text"]
+        assert "The actual note content." in fm_chunks[0]["text"]
+        assert fm_chunks[0]["start_line"] == 9  # frontmatter is lines 1-8; body at 9
+        fm_text = fm_note.read_text(encoding="utf-8")
+        assert frontmatter_tags(split_frontmatter(fm_text.splitlines())[0]) == [
+            "clippings",
+            "reading",
+        ]
+        assert "clippings" in chunk_metadata("Clip.md", fm_text, 0)["tags"]
+        # Flow-list and scalar tag forms, and author's block list is not harvested.
+        assert frontmatter_tags(["tags: [a, b, c]"]) == ["a", "b", "c"]
+        assert frontmatter_tags(["tags: solo"]) == ["solo"]
+        assert split_frontmatter(["no frontmatter here"]) == ([], 1)
+        # An unterminated block is treated as ordinary content, not eaten.
+        assert split_frontmatter(["---", "title: x", "body"]) == ([], 1)
         # Hidden/excluded directories are skipped by the index scan (P0-2).
         (root / ".trash").mkdir()
         (root / ".trash" / "deleted.md").write_text("# Deleted\nold\n", encoding="utf-8")

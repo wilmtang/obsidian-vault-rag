@@ -330,6 +330,14 @@ inside a ``` fence no longer splits a chunk or gets stored as a heading. The sam
 fence-stripping runs before Obsidian tag extraction, so `#include`, `#define`,
 and CSS `#fff` inside code blocks are not harvested as tags.
 
+A leading YAML frontmatter block (a `---` fence at the very top, closed by
+another `---`) is stripped before chunking, so its keys do not pollute the first
+chunk's text or its embedding. Line numbers are preserved, so citations still
+point at real file lines. Frontmatter `tags:` are parsed with a small stdlib
+reader — flow lists (`tags: [a, b]`), block lists (`tags:` then `- a` lines),
+and bare scalars — and merged into every chunk's `tags`, so a note tagged only
+in its header is still reachable with `--tag`.
+
 Oversized sections are split around `RAG_CHUNK_CHARS`, default `3200`, with a
 small overlap, default `300` characters:
 
@@ -852,8 +860,8 @@ That tests:
 Current deliberate limits:
 
 1. No OCR for PNGs.
-2. Partial Obsidian parsing: inline `#tags` are extracted (fence-aware), but
-   YAML frontmatter, backlinks, and `[[wikilinks]]` are not yet parsed.
+2. Partial Obsidian parsing: inline `#tags` (fence-aware) and YAML frontmatter
+   `tags:` are extracted, but backlinks and `[[wikilinks]]` are not yet parsed.
 3. No streaming output.
 4. No watcher.
 5. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
@@ -861,8 +869,8 @@ Current deliberate limits:
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The next useful upgrade is probably parsing frontmatter and `[[wikilinks]]` into
-structured SQLite columns.
+The next useful upgrade is probably parsing `[[wikilinks]]` into a structured
+links table for neighbor-aware retrieval.
 
 ## Debugging Bad Answers
 

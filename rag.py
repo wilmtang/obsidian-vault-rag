@@ -1028,6 +1028,31 @@ def sources_markdown(matches: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def snippet(text: str, width: int = 160) -> str:
+    """One-line preview of a chunk: whitespace collapsed and truncated."""
+    collapsed = " ".join((text or "").split())
+    return collapsed if len(collapsed) <= width else collapsed[: width - 1] + "…"
+
+
+def _fmt_num(value, spec: str) -> str:
+    return format(value, spec) if isinstance(value, (int, float)) else "-"
+
+
+def format_search_results(matches: list[dict]) -> str:
+    """Render `search` output: one header line per match plus a snippet, no LLM."""
+    if not matches:
+        return "No chunks matched."
+    lines = []
+    for rank, m in enumerate(matches, 1):
+        heading = f"  {m['heading']}" if m.get("heading") else ""
+        lines.append(
+            f"{rank}\t{_fmt_num(m.get('score'), '.3f')}\t{m.get('source', '')}\t"
+            f"{m['path']}:{m['start_line']}-{m['end_line']}{heading}"
+        )
+        lines.append(f"\t{snippet(m.get('text', ''))}")
+    return "\n".join(lines)
+
+
 def chat_loop(
     db: Path,
     limit: int,
@@ -1141,6 +1166,55 @@ def recent_logs(db: Path, limit: int):
         """,
         (limit,),
     ).fetchall()
+
+
+def query_detail(db: Path, query_id: int):
+    """Fetch one stored query and its ranked matches, or None if the id is unknown."""
+    con = connect(db)
+    row = con.execute(
+        """
+        SELECT id, created_at, question, retrieval_question, limit_n, candidate_n,
+               search_mode, chat_model, embed_model, latency_ms, answer
+        FROM queries WHERE id = ?
+        """,
+        (query_id,),
+    ).fetchone()
+    if not row:
+        return None
+    matches = con.execute(
+        """
+        SELECT rank, chunk_id, path, heading, start_line, end_line, distance, score, source
+        FROM query_matches WHERE query_id = ? ORDER BY rank
+        """,
+        (query_id,),
+    ).fetchall()
+    return row, matches
+
+
+def format_query_detail(row, matches) -> str:
+    """Render `logs --id N`: the stored query plus the chunks it retrieved."""
+    (qid, created_at, question, retrieval_question, limit_n, candidate_n,
+     search_mode, chat_model, embed_model, latency_ms, answer) = row
+    lines = [
+        f"query {qid}\t{created_at}\t{latency_ms}ms\tmode={search_mode or ''}",
+        f"question:  {question}",
+    ]
+    if retrieval_question and retrieval_question != question:
+        lines.append(f"retrieval: {retrieval_question}")
+    lines.append(
+        f"limit={limit_n} candidates={candidate_n} chat={chat_model} embed={embed_model}"
+    )
+    lines.append(f"matches ({len(matches)}):")
+    for rank, chunk_id, path, heading, start_line, end_line, distance, score, source in matches:
+        head = f"  {heading}" if heading else ""
+        lines.append(
+            f"  [{rank}] {source or ''}\tdist={_fmt_num(distance, '.4f')} "
+            f"score={_fmt_num(score, '.3f')}\t{path}:{start_line}-{end_line}{head}"
+        )
+    lines.append("")
+    lines.append("answer:")
+    lines.append(answer)
+    return "\n".join(lines)
 
 
 def load_eval_cases(path: Path) -> list[dict]:
@@ -1305,6 +1379,25 @@ def selftest():
             [{"path": "Algorithms.md", "heading": "Search", "start_line": 1, "end_line": 2}]
         )
         assert "[1] Algorithms.md:1-2 - Search" in source_text
+        # P1-5: search/logs formatting helpers.
+        assert snippet("a  b\n\nc") == "a b c"
+        assert snippet("x" * 200, 10).endswith("…") and len(snippet("x" * 200, 10)) == 10
+        rendered = format_search_results(
+            [
+                {
+                    "path": "A.md",
+                    "heading": "Search",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "score": 0.5,
+                    "source": "vector+keyword",
+                    "text": "Binary  search\nhalves a list.",
+                }
+            ]
+        )
+        assert "1\t0.500\tvector+keyword\tA.md:1-2  Search" in rendered
+        assert "Binary search halves a list." in rendered
+        assert format_search_results([]) == "No chunks matched."
         assert extract_tags("# Search\nUse #algorithm and #cs/search") == [
             "algorithm",
             "cs/search",
@@ -1359,6 +1452,16 @@ def selftest():
         assert con.execute("SELECT COUNT(*) FROM query_matches WHERE query_id = ?", (qid,)).fetchone()[0] == 1
         logged = con.execute("SELECT retrieval_question FROM queries WHERE id = ?", (qid,)).fetchone()[0]
         assert logged == "expanded binary search?"
+        # P1-5: `logs --id N` renders one stored query and its matches.
+        detail = query_detail(db, qid)
+        assert detail is not None
+        detail_text = format_query_detail(*detail)
+        assert f"query {qid}" in detail_text
+        assert "question:  binary search?" in detail_text
+        assert "retrieval: expanded binary search?" in detail_text
+        assert "Algorithms.md:1-2" in detail_text
+        assert "Binary search halves a sorted list." in detail_text
+        assert query_detail(db, 999999) is None
         assert eval_hit({"expected_paths": ["Algorithms.md"]}, [{"path": "Algorithms.md", "id": "x"}])
         assert not eval_hit({"expected_paths": ["Graphs.md"]}, [{"path": "Algorithms.md", "id": "x"}])
         # P1-4: transient relay errors retry with backoff, then succeed. Sleep is
@@ -1441,8 +1544,21 @@ def main():
         help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
     )
     chat_cmd.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    se = sub.add_parser("search")
+    se.add_argument("query", nargs="+")
+    se.add_argument("--limit", type=int, default=6)
+    se.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
+    se.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
+    se.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
+    se.add_argument(
+        "--tag",
+        action="append",
+        help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
+    )
+    se.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
+    logs.add_argument("--id", type=int, help="Dump one stored query and its retrieved chunks.")
     ev = sub.add_parser("eval")
     ev.add_argument("--file", type=Path, default=DEFAULT_EVALS)
     ev.add_argument("--limit", type=int, default=6)
@@ -1476,9 +1592,25 @@ def main():
             args.search,
             args.candidates,
         )
+    elif args.cmd == "search":
+        matches = search(
+            args.db,
+            " ".join(args.query),
+            args.limit,
+            cli_filters(args),
+            args.search,
+            args.candidates,
+        )
+        print(format_search_results(matches))
     elif args.cmd == "logs":
-        for qid, created_at, latency_ms, mode, question in recent_logs(args.db, args.limit):
-            print(f"{qid}\t{created_at}\t{latency_ms}ms\t{mode}\t{question}")
+        if args.id is not None:
+            detail = query_detail(args.db, args.id)
+            if detail is None:
+                raise SystemExit(f"No query with id {args.id}")
+            print(format_query_detail(*detail))
+        else:
+            for qid, created_at, latency_ms, mode, question in recent_logs(args.db, args.limit):
+                print(f"{qid}\t{created_at}\t{latency_ms}ms\t{mode}\t{question}")
     elif args.cmd == "eval":
         if not run_eval(args.db, args.file, args.limit, args.search, args.candidates):
             raise SystemExit(1)

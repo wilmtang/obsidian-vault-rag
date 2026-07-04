@@ -26,12 +26,13 @@ created from Homebrew Python.
 
 ## What This Does
 
-The script has six commands:
+The script has seven commands:
 
 ```bash
 python rag.py index               # scan the vault, chunk, embed
 python rag.py ask "question"      # one-shot retrieval-augmented answer
 python rag.py chat                # interactive, history-aware REPL
+python rag.py search "question"   # show retrieved chunks only, no LLM call
 python rag.py logs                # inspect recent query traces
 python rag.py eval                # run the retrieval regression set
 python rag.py selftest            # offline regression check
@@ -610,6 +611,16 @@ failure point. If the right chunk was absent from `query_matches`, the retrieval
 strategy needs work. If the right chunk was present but the answer ignored it,
 the prompt or model choice is the next suspect.
 
+`logs --limit N` lists the most recent queries; `logs --id N` dumps one query in
+full — the question, the actual retrieval query (which differs in `chat`), every
+retrieved chunk with its rank, source, distance, and score, and the stored
+answer:
+
+```bash
+python rag.py logs --limit 5
+python rag.py logs --id 42
+```
+
 ## Retrieval Evals
 
 The repo has a tiny retrieval regression set in `evals/questions.jsonl`:
@@ -824,13 +835,24 @@ structured SQLite columns.
 Bad answers usually come from one of three places:
 
 1. The note was not indexed: run `python rag.py index`.
-2. Retrieval picked the wrong chunks: lower or raise `--limit`, or inspect the
-   chunk table directly with `sqlite3 vault-rag.sqlite3`.
+2. Retrieval picked the wrong chunks: inspect exactly what retrieval returns —
+   with no LLM call — using `search`, then adjust `--limit`, `--candidates`, or
+   `--search`:
+
+   ```bash
+   python rag.py search "sqlite load_extension" --search keyword
+   python rag.py search "binary search" --candidates 50
+   ```
+
+   `search` prints, per match, its rank, rerank score, retrieval source
+   (`vector` / `keyword` / `vector+keyword`), `path:start-end`, heading, and a
+   snippet. To review a question you already asked, `logs --id N` shows the
+   chunks that were actually sent to the model.
 3. The right chunks were retrieved but the model ignored them: tighten the prompt
    or use a stronger chat model.
 
 Do not start by changing the model. First prove the right evidence is being sent
-to the model.
+to the model — `search` and `logs --id N` are how you prove it.
 
 If retrieval fails with:
 

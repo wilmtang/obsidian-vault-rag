@@ -26,11 +26,15 @@ created from Homebrew Python.
 
 ## What This Does
 
-The script has two commands:
+The script has six commands:
 
 ```bash
-python rag.py index
-python rag.py ask "question"
+python rag.py index               # scan the vault, chunk, embed
+python rag.py ask "question"      # one-shot retrieval-augmented answer
+python rag.py chat                # interactive, history-aware REPL
+python rag.py logs                # inspect recent query traces
+python rag.py eval                # run the retrieval regression set
+python rag.py selftest            # offline regression check
 ```
 
 `index` scans the vault for `*.md` files, splits them into chunks, and writes
@@ -116,6 +120,7 @@ CREATE TABLE queries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   question TEXT NOT NULL,
+  retrieval_question TEXT,
   limit_n INTEGER NOT NULL,
   candidate_n INTEGER,
   search_mode TEXT,
@@ -549,6 +554,35 @@ That instruction does not make hallucination impossible. It just makes the
 failure mode visible: if retrieval picked bad chunks, the answer should either
 cite irrelevant context or say there is not enough context.
 
+## Chat Mode
+
+`ask` is one-shot. `chat` is an interactive REPL for follow-up questions:
+
+```bash
+python rag.py chat
+rag> what are my notes on binary search?
+rag> what is its complexity?
+rag> /reset
+rag> /exit
+```
+
+Each turn runs the same retrieval and generation path as `ask` and prints the
+answer with the same `## Sources` footer. Two things differ:
+
+- **History-aware retrieval.** The retrieval query for a follow-up prepends the
+  last few questions, so "what is *its* complexity?" still retrieves binary-search
+  chunks. Use `/reset` to clear the history when you switch topics (otherwise
+  stale terms keep leaking into retrieval). The conversation is also passed to the
+  model, but only to resolve follow-up wording — answers still come only from the
+  freshly retrieved vault context.
+- **Errors do not end the session.** A transient relay error (a 429, a 5xx, a
+  timeout) or a filter that matches nothing prints an `Error:` line and returns
+  you to the prompt with your history intact, instead of exiting.
+
+Quit with `/exit`, `/quit`, `:q`, `exit`, `quit`, or Ctrl-D. The same
+`--limit`, `--candidates`, `--search`, `--path`, `--folder`, and `--tag` flags
+as `ask` apply to the whole session.
+
 ## Query Logging
 
 Every successful `ask` call writes a trace into SQLite:
@@ -558,10 +592,11 @@ python rag.py ask "what did I write about sqlite load_extension?"
 python rag.py logs --limit 5
 ```
 
-`queries` stores the question, answer, model names, selected `--limit`,
-`--candidates`, search mode, and latency. `query_matches` stores one row per
-retrieved chunk with its rank, source path, line range, sqlite-vec distance,
-final rerank score, and retrieval source.
+`queries` stores the question, the `retrieval_question` actually sent to search
+(they differ in `chat`, where prior turns are folded in), answer, model names,
+selected `--limit`, `--candidates`, search mode, and latency. `query_matches`
+stores one row per retrieved chunk with its rank, source path, line range,
+sqlite-vec distance, final rerank score, and retrieval source.
 
 This solves the most common RAG debugging problem: a bad answer can come from
 retrieval, prompting, or model behavior. The log lets you check the first
@@ -763,17 +798,16 @@ That tests:
 Current deliberate limits:
 
 1. No OCR for PNGs.
-2. No Obsidian-specific parsing for frontmatter, tags, backlinks, or
-   `[[wikilinks]]`.
-3. No reranker.
-4. No streaming output.
-5. No watcher.
-6. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
+2. Partial Obsidian parsing: inline `#tags` are extracted (fence-aware), but
+   YAML frontmatter, backlinks, and `[[wikilinks]]` are not yet parsed.
+3. No streaming output.
+4. No watcher.
+5. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The next useful upgrade is probably parsing frontmatter/tags/links into
+The next useful upgrade is probably parsing frontmatter and `[[wikilinks]]` into
 structured SQLite columns.
 
 ## Debugging Bad Answers

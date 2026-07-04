@@ -880,7 +880,8 @@ def embed_pending_chunks(con: sqlite3.Connection) -> int:
         """,
         (EMBED_MODEL,),
     ).fetchall()
-    for i in range(0, len(pending), EMBED_BATCH):
+    total = len(pending)
+    for i in range(0, total, EMBED_BATCH):
         batch = pending[i : i + EMBED_BATCH]
         texts = [embedding_input(row[1], row[2] or "", row[3]) for row in batch]
         vectors = embed_texts(texts)
@@ -890,7 +891,11 @@ def embed_pending_chunks(con: sqlite3.Connection) -> int:
                 (json.dumps(vector, separators=(",", ":")), EMBED_MODEL, row[0]),
             )
         con.commit()
-    return len(pending)
+        # A first index run is ~120 silent batches over minutes; report progress
+        # to stderr so stdout stays parseable and the run does not look hung.
+        done = min(i + EMBED_BATCH, total)
+        print(f"embedded {done}/{total} chunks", file=sys.stderr)
+    return total
 
 
 def cosine(a: list[float], b: list[float]) -> float:

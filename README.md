@@ -305,6 +305,10 @@ backoff (1s, then 4s) before giving up, so a single blip no longer aborts a
 long backfill. Each embedding batch is committed as it lands, so even a final
 failure only means re-running `index` to resume.
 
+A first (or `--force`) run embeds hundreds of chunks in batches over several
+minutes. Each batch prints an `embedded {done}/{total} chunks` line to stderr so
+the run does not look hung; stdout stays clean for the final summary line.
+
 `vec_chunks` is rebuilt every index run. That is cheap for this vault and avoids
 edge cases where a chunk row changes but the vector index is not updated.
 

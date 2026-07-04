@@ -620,22 +620,49 @@ def merge_matches(vector: list[dict], keyword: list[dict], limit: int) -> list[d
     return sorted(merged.values(), key=lambda match: match["score"], reverse=True)[:limit]
 
 
+# Weight of the (normalized) first-stage signal relative to lexical overlap in the
+# reranker. The old code used a raw 1/(60+rank) first-stage term (~0.016 max) while
+# overlap ran 0-1, a ~60x imbalance that turned reranking into a pure lexical sort
+# and buried semantic-only matches. 1.5 balances the two (first-stage 0-1.5 vs
+# overlap 0-~1.35) and holds/improves the P2-1 eval MRR; overlap still rescues a
+# strong exact match from a middling first-stage rank.
+RERANK_FS_WEIGHT = float(os.environ.get("RAG_RERANK_FS_WEIGHT", "1.5"))
+
+
+def minmax_norm(values: list[float]) -> list[float]:
+    """Scale to [0, 1]; all-equal inputs map to 0.0 (the signal adds nothing)."""
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    return [(v - lo) / span for v in values] if span else [0.0 for _ in values]
+
+
 def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]:
     terms = set(keyword_terms(question))
-    if not terms:
+    if not terms or not matches:
         return matches[:limit]
+    # First-stage signal: the reciprocal rank of the already best-first candidate
+    # order, min-max normalized so it is comparable in scale to lexical overlap
+    # instead of being ~60x smaller.
+    fs_norm = minmax_norm([1 / (60 + rank) for rank in range(1, len(matches) + 1)])
     reranked = []
-    for rank, match in enumerate(matches, 1):
-        haystack = " ".join(
-            [match.get("path", ""), match.get("heading", ""), match.get("text", "")]
-        ).lower()
-        title = " ".join([match.get("path", ""), match.get("heading", "")]).lower()
-        overlap = sum(1 for term in terms if term in haystack) / len(terms)
-        title_overlap = sum(1 for term in terms if term in title) / len(terms)
+    for i, match in enumerate(matches):
+        # Word-boundary matching (whole tokens, not substrings) so "search" no
+        # longer matches "research".
+        hay_words = set(
+            keyword_terms(
+                " ".join([match.get("path", ""), match.get("heading", ""), match.get("text", "")])
+            )
+        )
+        title_words = set(
+            keyword_terms(" ".join([match.get("path", ""), match.get("heading", "")]))
+        )
+        overlap = len(terms & hay_words) / len(terms)
+        title_overlap = len(terms & title_words) / len(terms)
         source_agreement = 0.1 if "+" in match.get("source", "") else 0.0
-        first_stage = 1 / (60 + rank)
         match = {**match, "first_stage_score": match.get("score")}
-        match["score"] = first_stage + overlap + (0.25 * title_overlap) + source_agreement
+        match["score"] = (
+            RERANK_FS_WEIGHT * fs_norm[i] + overlap + 0.25 * title_overlap + source_agreement
+        )
         reranked.append(match)
     return sorted(reranked, key=lambda match: match["score"], reverse=True)[:limit]
 
@@ -1377,14 +1404,26 @@ def selftest():
             [{"id": "a", "path": "A.md", "score": 0.0, "source": "keyword"}],
             1,
         )[0]["source"] == "vector+keyword"
-        assert rerank_matches(
+        # P2-2: min-max normalizes the first-stage signal to [0, 1] so it blends
+        # with lexical overlap instead of being ~60x smaller.
+        assert minmax_norm([1.0, 3.0, 2.0]) == [0.0, 1.0, 0.5]
+        assert minmax_norm([5.0, 5.0]) == [0.0, 0.0]
+        # Word-boundary matching: "search" is a token in "vector search index" but
+        # not in "deep research notes" (the old substring test matched both).
+        assert "search" in set(keyword_terms("vector search index"))
+        assert "search" not in set(keyword_terms("deep research notes"))
+        # Lexical overlap still rescues a strong exact match from a middling
+        # first-stage rank: the exact hit at rank 2 outranks the non-match at rank 1.
+        rescued = rerank_matches(
             "binary search",
             [
-                {"id": "a", "path": "A.md", "heading": "", "text": "Graph traversal"},
-                {"id": "b", "path": "B.md", "heading": "", "text": "Binary search"},
+                {"id": "top", "path": "A.md", "heading": "", "text": "graph traversal"},
+                {"id": "hit", "path": "B.md", "heading": "", "text": "binary search halves a list"},
+                {"id": "bot", "path": "C.md", "heading": "", "text": "hash tables"},
             ],
             1,
-        )[0]["id"] == "b"
+        )
+        assert rescued[0]["id"] == "hit"
         docs = [
             {"path": "Search.md", "embedding": [1.0, 0.0]},
             {"path": "Graphs.md", "embedding": [0.0, 1.0]},

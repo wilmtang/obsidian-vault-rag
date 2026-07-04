@@ -451,15 +451,30 @@ This project uses a deterministic local reranker instead of another model call.
 For each candidate it computes:
 
 ```text
-first-stage rank score
-question-term overlap in path + heading + text
+first-stage rank score  (min-max normalized to 0-1 across the candidate pool)
+question-term overlap in path + heading + text  (whole-word, not substring)
 extra title/path overlap
 small boost when vector and keyword search both found the same chunk
 ```
 
+The final score is `RAG_RERANK_FS_WEIGHT * first_stage + overlap + 0.25 *
+title_overlap + source_agreement`. Two details matter:
+
+- **Balanced blend.** The first-stage signal is min-max normalized to `0-1` and
+  weighted (`RAG_RERANK_FS_WEIGHT`, default `1.5`) so it is comparable to lexical
+  overlap. The earlier version added a raw `1/(60+rank)` term (~`0.016` at most)
+  next to an overlap that ran `0-1`, a ~60× imbalance that made reranking a pure
+  lexical-overlap sort and buried semantic-only matches. Overlap still rescues a
+  strong exact match from a middling first-stage rank; it just no longer
+  overrides the first stage wholesale.
+- **Whole-word matching.** Overlap counts query *tokens* present in the
+  candidate, not substrings, so "search" no longer matches "research".
+
 That score replaces the raw first-stage score before logging and context
 packing. The original merge score is kept as `first_stage_score` in memory while
-the final `score` in `query_matches` is the rerank score.
+the final `score` in `query_matches` is the rerank score. The weight was tuned
+against the `eval` set (P2-1): hit-rate holds and MRR improves across hybrid,
+vector, and keyword modes.
 
 This solves a common large-scale RAG problem: the first 30 retrieved chunks may
 contain the right evidence, but the top 6 by vector distance or keyword rank are

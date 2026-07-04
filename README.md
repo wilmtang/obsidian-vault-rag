@@ -295,6 +295,12 @@ The chunker is Markdown-aware in the minimal useful sense:
 
 The current heading is stored with each chunk.
 
+Heading detection is fence-aware. A heading is a line matching `^#{1,6}\s`
+outside a fenced code block, so a shell comment or a `#include` / `#define` line
+inside a ``` fence no longer splits a chunk or gets stored as a heading. The same
+fence-stripping runs before Obsidian tag extraction, so `#include`, `#define`,
+and CSS `#fff` inside code blocks are not harvested as tags.
+
 Oversized sections are split around `RAG_CHUNK_CHARS`, default `3200`, with a
 small overlap, default `300` characters:
 

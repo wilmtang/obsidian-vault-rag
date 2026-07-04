@@ -168,6 +168,44 @@ def split_long(text: str, start_line: int):
         yield text.strip(), start_line, start_line + text.count("\n")
 
 
+def fence_token(line: str) -> str | None:
+    """Return the fence marker (```` ``` ```` or ``~~~``) if this line opens or closes
+    a fenced code block, else None. Info strings after the marker are ignored."""
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        return "```"
+    if stripped.startswith("~~~"):
+        return "~~~"
+    return None
+
+
+def is_heading(line: str) -> bool:
+    """A real ATX heading: 1-6 leading ``#`` then whitespace. Excludes ``#include``,
+    ``#define``, ``#fff``, and bare ``#`` — none of which are Markdown headings."""
+    return re.match(r"^#{1,6}\s", line) is not None
+
+
+def strip_code_fences(text: str) -> str:
+    """Drop fenced code blocks so their ``#`` lines are not mistaken for headings or
+    Obsidian tags. State toggles on lines whose stripped text opens/closes a fence."""
+    out = []
+    in_fence = False
+    fence_marker = ""
+    for line in text.splitlines():
+        token = fence_token(line)
+        if in_fence:
+            if token == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            continue
+        if token:
+            in_fence = True
+            fence_marker = token
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def markdown_chunks(path: Path, rel: str):
     """Yield chunks with source metadata suitable for citation."""
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -175,6 +213,8 @@ def markdown_chunks(path: Path, rel: str):
     buf = []
     start = 1
     n = 0
+    in_fence = False
+    fence_marker = ""
 
     def flush(end_line: int):
         nonlocal buf, start, n
@@ -196,9 +236,23 @@ def markdown_chunks(path: Path, rel: str):
         start = end_line + 1
 
     for line_no, line in enumerate(lines, 1):
-        if line.startswith("#") and buf:
+        token = fence_token(line)
+        if in_fence:
+            if token == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            buf.append(line)
+            continue
+        if token:
+            in_fence = True
+            fence_marker = token
+            buf.append(line)
+            continue
+        # Only real headings outside code fences start a new chunk. A shell
+        # comment or ``#include`` inside a fence must not split the section.
+        if is_heading(line) and buf:
             yield from flush(line_no - 1)
-        if line.startswith("#"):
+        if is_heading(line):
             heading = line.lstrip("#").strip()
             start = line_no
         buf.append(line)
@@ -397,7 +451,10 @@ def metadata_matches(match: dict, filters: dict | None) -> bool:
 
 
 def extract_tags(text: str) -> list[str]:
-    return sorted(set(re.findall(r"(?<![\w`])#([A-Za-z][A-Za-z0-9_/-]*)", text)))
+    # Strip fenced code first so ``#include`` / ``#define`` / CSS ``#fff`` inside
+    # code blocks are not harvested as Obsidian tags.
+    cleaned = strip_code_fences(text)
+    return sorted(set(re.findall(r"(?<![\w`])#([A-Za-z][A-Za-z0-9_/-]*)", cleaned)))
 
 
 def encode_tags(tags: list[str]) -> str:
@@ -1079,6 +1136,26 @@ def selftest():
         chunks = list(markdown_chunks(note, "Algorithms.md"))
         assert chunks[0]["heading"] == "Search"
         assert "halves" in chunks[0]["text"]
+        # Fence-aware chunking: a ``#`` line inside a code fence is not a heading
+        # and must not split the section (P0-1).
+        fenced = root / "Fenced.md"
+        fenced.write_text(
+            "# Real Heading\n"
+            "Intro line.\n"
+            "```sh\n"
+            "# shell comment, not a heading\n"
+            "#include <stdio.h>\n"
+            "echo hi\n"
+            "```\n"
+            "More text after the fence.\n",
+            encoding="utf-8",
+        )
+        fenced_chunks = list(markdown_chunks(fenced, "Fenced.md"))
+        assert len(fenced_chunks) == 1
+        assert fenced_chunks[0]["heading"] == "Real Heading"
+        assert "shell comment" in fenced_chunks[0]["text"]
+        assert not is_heading("#include <stdio.h>")
+        assert is_heading("## Real Heading")
         con.execute(
             """
             INSERT INTO chunks
@@ -1147,6 +1224,10 @@ def selftest():
             "algorithm",
             "cs/search",
         ]
+        # Tags inside code fences are not Obsidian tags (P0-1).
+        assert extract_tags(
+            "```c\n#include <stdio.h>\n#define X 1\n```\nSee #realtag here."
+        ) == ["realtag"]
         assert metadata_matches(
             {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
             {"path": "Tricks/%", "folder": "Tricks", "tags": ["shell"]},

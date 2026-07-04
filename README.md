@@ -251,6 +251,18 @@ For each file:
 This gives cheap consistency without filesystem watchers. Re-running `index` is
 the update mechanism.
 
+The hash check skips a file when its text is unchanged. That is wrong after a
+chunking-logic change (for example fence-aware headings): the file text is the
+same, so the stale chunks would survive. Force a full re-chunk and re-embed with:
+
+```bash
+python rag.py index --force
+```
+
+`--force` ignores the stored hashes, re-chunks every note, and backfills
+embeddings for the new chunk text. A plain `index` run afterwards reports
+`0 changed files` again.
+
 The main invariant is:
 
 ```text
@@ -673,6 +685,13 @@ python rag.py index
 Run it after editing notes. Because indexing is hash-based, unchanged files are
 skipped. In the current vault, a clean re-run reports `0 changed files`,
 `0 embedded chunks`, and `1946 sqlite-vec rows` rebuilt.
+
+After a change to the chunking logic itself, re-run with `--force` so unchanged
+files are re-chunked instead of skipped:
+
+```bash
+python rag.py index --force
+```
 
 Add a watcher only if manually re-running this becomes annoying.
 

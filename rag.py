@@ -207,8 +207,13 @@ def markdown_chunks(path: Path, rel: str):
         yield from flush(len(lines))
 
 
-def index(vault: Path, db: Path) -> tuple[int, int, int]:
-    """Refresh chunks and embeddings, touching only changed or missing rows."""
+def index(vault: Path, db: Path, force: bool = False) -> tuple[int, int, int]:
+    """Refresh chunks and embeddings, touching only changed or missing rows.
+
+    ``force`` ignores stored file hashes and re-chunks every note. Use it after a
+    chunking-logic change (fence-aware headings, frontmatter stripping) that does
+    not alter file text and so would otherwise be skipped by the hash check.
+    """
     con = connect(db)
     seen = set()
     changed = 0
@@ -219,7 +224,7 @@ def index(vault: Path, db: Path) -> tuple[int, int, int]:
         text = path.read_text(encoding="utf-8", errors="replace")
         h = sha256(text)
         old = con.execute("SELECT hash FROM files WHERE path = ?", (rel,)).fetchone()
-        if old and old[0] == h:
+        if old and old[0] == h and not force:
             continue
 
         meta = chunk_metadata(rel, text, path.stat().st_mtime)
@@ -1182,7 +1187,12 @@ def main():
     parser.add_argument("--vault", type=Path, default=DEFAULT_VAULT)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("index")
+    idx = sub.add_parser("index")
+    idx.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-chunk and re-embed every note, ignoring stored file hashes.",
+    )
     q = sub.add_parser("ask")
     q.add_argument("question", nargs="+")
     q.add_argument("--limit", type=int, default=6)
@@ -1209,7 +1219,7 @@ def main():
     args = parser.parse_args()
 
     if args.cmd == "index":
-        changed, embedded, vec_rows = index(args.vault, args.db)
+        changed, embedded, vec_rows = index(args.vault, args.db, args.force)
         count = connect(args.db).execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         print(
             f"indexed {changed} changed files, embedded {embedded} chunks, "

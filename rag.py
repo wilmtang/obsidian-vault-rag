@@ -985,16 +985,23 @@ def chat_loop(
             continue
         if question in {"/exit", "/quit", ":q", "exit", "quit"}:
             break
-        answer, matches = answer_with_matches(
-            con,
-            question,
-            limit,
-            filters,
-            mode,
-            candidates,
-            history,
-            conversation_query(history, question),
-        )
+        # A transient relay error (429/5xx) or a filter that matches nothing
+        # raises SystemExit inside answer_with_matches. Catch it so one bad turn
+        # does not kill the session and lose the conversation history.
+        try:
+            answer, matches = answer_with_matches(
+                con,
+                question,
+                limit,
+                filters,
+                mode,
+                candidates,
+                history,
+                conversation_query(history, question),
+            )
+        except (SystemExit, Exception) as exc:
+            print(f"Error: {exc}")
+            continue
         print_markdown(f"{answer}\n\n{sources_markdown(matches)}")
         history.append((question, answer))
 

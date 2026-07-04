@@ -444,7 +444,24 @@ def has_filters(filters: dict | None) -> bool:
     return bool(filters and any(filters.values()))
 
 
+def no_match_message(con: sqlite3.Connection, filters: dict | None) -> str:
+    """Explain why retrieval returned nothing. An empty index and filters that
+    excluded every chunk are different problems with different fixes; the old
+    single "run index first" message was misleading in the filter case."""
+    total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    if not total:
+        return "No local chunks yet. Run `python rag.py index` first."
+    if has_filters(filters):
+        return (
+            "No chunks matched your filters (--path / --folder / --tag). "
+            "Loosen or remove them."
+        )
+    return "No chunks matched this question."
+
+
 def like(value: str, pattern: str) -> bool:
+    # SQL LIKE (which the README references) is case-insensitive, so `--path
+    # "algorithm%"` must still match `Algorithms.md`.
     regex = []
     for char in pattern:
         if char == "%":
@@ -453,7 +470,7 @@ def like(value: str, pattern: str) -> bool:
             regex.append(".")
         else:
             regex.append(re.escape(char))
-    return re.fullmatch("".join(regex), value) is not None
+    return re.fullmatch("".join(regex), value, re.IGNORECASE) is not None
 
 
 def metadata_matches(match: dict, filters: dict | None) -> bool:
@@ -924,7 +941,7 @@ def answer_with_matches(
     search_question = retrieval_question or question
     matches = search_con(con, search_question, limit, filters, mode, candidates)
     if not matches:
-        raise SystemExit("No local chunks matched. Run `python rag.py index` first.")
+        raise SystemExit(no_match_message(con, filters))
     answer = chat(question, matches, history)
     log_query(
         con,
@@ -1254,6 +1271,21 @@ def selftest():
             {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
             {"tags": ["python"]},
         )
+        # P1-1a: --path is case-insensitive, like SQL LIKE, so a lowercase pattern
+        # still matches a capitalized note name.
+        assert like("Algorithms.md", "algorithm%")
+        assert like("Recipes/shell-recipes.md", "tricks/%")
+        assert not like("Algorithms.md", "graph%")
+        # P1-1b: repeated --tag values are OR'd — a chunk with any wanted tag matches.
+        assert metadata_matches(
+            {"path": "x.md", "folder": "", "tags": ["shell"]},
+            {"tags": ["python", "shell"]},
+        )
+        # P1-1c: an empty index and filters-matched-nothing are distinct messages.
+        empty_db = connect(root / "empty.sqlite3")
+        assert "index" in no_match_message(empty_db, None)
+        assert "filters" in no_match_message(con, {"path": "Zzz%"})
+        assert "question" in no_match_message(con, None)
         qid = log_query(
             con,
             "binary search?",
@@ -1298,14 +1330,22 @@ def main():
     q.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
     q.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
     q.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
-    q.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
+    q.add_argument(
+        "--tag",
+        action="append",
+        help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
+    )
     q.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     chat_cmd = sub.add_parser("chat")
     chat_cmd.add_argument("--limit", type=int, default=6)
     chat_cmd.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
     chat_cmd.add_argument("--path", help="SQL-LIKE relative path filter, for example 'Tricks/%%'")
     chat_cmd.add_argument("--folder", help="Exact relative folder filter, for example 'Tricks'")
-    chat_cmd.add_argument("--tag", action="append", help="Required Obsidian tag without or with #")
+    chat_cmd.add_argument(
+        "--tag",
+        action="append",
+        help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
+    )
     chat_cmd.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)

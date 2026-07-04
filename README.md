@@ -501,8 +501,11 @@ python rag.py ask "project ideas" --tag project
 ```
 
 `--path` uses SQL `LIKE`-style wildcards: `%` means any characters and `_` means
-one character. `--folder` is an exact relative folder match, such as `Tricks`.
-`--tag` can be repeated and may be written with or without `#`.
+one character. Matching is case-insensitive, like SQL `LIKE`, so `--path
+"algorithm%"` still matches `Algorithms.md`. `--folder` is an exact
+relative folder match, such as `Tricks`. `--tag` can be repeated and may be
+written with or without `#`; a chunk matches if it carries **any** of the
+requested tags (OR).
 
 The implementation is deliberately simple. For filtered searches, sqlite-vec
 returns the full local corpus ranked by vector distance, then Python applies the

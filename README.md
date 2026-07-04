@@ -463,10 +463,15 @@ first-stage rank score  (min-max normalized to 0-1 across the candidate pool)
 question-term overlap in path + heading + text  (whole-word, not substring)
 extra title/path overlap
 small boost when vector and keyword search both found the same chunk
+tiny recency tiebreak from modified_at (RAG_RERANK_RECENCY_WEIGHT, default 0.02)
 ```
 
 The final score is `RAG_RERANK_FS_WEIGHT * first_stage + overlap + 0.25 *
-title_overlap + source_agreement`. Two details matter:
+title_overlap + source_agreement + RAG_RERANK_RECENCY_WEIGHT * recency`, where
+`recency` is `modified_at` min-max normalized across the pool. The recency term
+is deliberately tiny (default `0.02`) so a newer note only wins a near-tie; at
+`0.03`+ it starts reshuffling relevant matches and the eval MRR drops. Two other
+details matter:
 
 - **Balanced blend.** The first-stage signal is min-max normalized to `0-1` and
   weighted (`RAG_RERANK_FS_WEIGHT`, default `1.5`) so it is comparable to lexical
@@ -537,6 +542,7 @@ Use filters when you know the scope:
 python rag.py ask "how do I reload zsh config?" --folder "Tricks"
 python rag.py ask "binary search details" --path "Algorithm%"
 python rag.py ask "project ideas" --tag project
+python rag.py ask "what did I change recently?" --since 30d
 ```
 
 `--path` uses SQL `LIKE`-style wildcards: `%` means any characters and `_` means
@@ -544,7 +550,10 @@ one character. Matching is case-insensitive, like SQL `LIKE`, so `--path
 "algorithm%"` still matches `Algorithms.md`. `--folder` is an exact
 relative folder match, such as `Tricks`. `--tag` can be repeated and may be
 written with or without `#`; a chunk matches if it carries **any** of the
-requested tags (OR).
+requested tags (OR). `--since` keeps only chunks whose note was modified on or
+after a cutoff, written as a relative age (`30d`, `2w`, `12h`) or an ISO date
+(`2026-01-31`); it reads the `modified_at` column. All filters compose, and each
+applies to `ask`, `chat`, and `search`.
 
 The implementation is deliberately simple. For filtered searches, sqlite-vec
 returns the full local corpus ranked by vector distance, then Python applies the

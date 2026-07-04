@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import datetime
 import hashlib
 import json
 import math
@@ -528,12 +529,30 @@ def like(value: str, pattern: str) -> bool:
     return re.fullmatch("".join(regex), value, re.IGNORECASE) is not None
 
 
+def parse_since(value: str) -> int:
+    """Convert a --since value to a unix timestamp: a relative age (``30d``,
+    ``2w``, ``12h``) or an ISO date (``2026-01-31``)."""
+    text = value.strip().lower()
+    rel = re.fullmatch(r"(\d+)([hdw])", text)
+    if rel:
+        unit = {"h": 3600, "d": 86400, "w": 604800}[rel.group(2)]
+        return int(time.time()) - int(rel.group(1)) * unit
+    try:
+        return int(datetime.datetime.strptime(text, "%Y-%m-%d").timestamp())
+    except ValueError:
+        raise SystemExit(
+            f"Invalid --since value: {value!r}. Use e.g. 30d, 2w, 12h, or 2026-01-31."
+        )
+
+
 def metadata_matches(match: dict, filters: dict | None) -> bool:
     if not filters:
         return True
     if filters.get("path") and not like(match["path"], filters["path"]):
         return False
     if filters.get("folder") and match["folder"] != filters["folder"].rstrip("/"):
+        return False
+    if filters.get("since") and (match.get("modified_at") or 0) < filters["since"]:
         return False
     wanted_tags = {tag.lstrip("#") for tag in filters.get("tags", [])}
     return not wanted_tags or bool(wanted_tags & set(match["tags"]))
@@ -684,6 +703,11 @@ def merge_matches(vector: list[dict], keyword: list[dict], limit: int) -> list[d
 # overlap 0-~1.35) and holds/improves the P2-1 eval MRR; overlap still rescues a
 # strong exact match from a middling first-stage rank.
 RERANK_FS_WEIGHT = float(os.environ.get("RAG_RERANK_FS_WEIGHT", "1.5"))
+# Recency tiebreak: a deliberately tiny weight so a newer note edges out an older
+# one only when relevance is otherwise a wash — it must not fight relevance. 0.02
+# is the largest value that holds the P2-1 eval MRR across all modes; 0.03+ starts
+# reshuffling relevant vector matches.
+RERANK_RECENCY_WEIGHT = float(os.environ.get("RAG_RERANK_RECENCY_WEIGHT", "0.02"))
 
 
 def minmax_norm(values: list[float]) -> list[float]:
@@ -701,6 +725,7 @@ def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]
     # order, min-max normalized so it is comparable in scale to lexical overlap
     # instead of being ~60x smaller.
     fs_norm = minmax_norm([1 / (60 + rank) for rank in range(1, len(matches) + 1)])
+    recency_norm = minmax_norm([match.get("modified_at") or 0 for match in matches])
     reranked = []
     for i, match in enumerate(matches):
         # Word-boundary matching (whole tokens, not substrings) so "search" no
@@ -718,7 +743,11 @@ def rerank_matches(question: str, matches: list[dict], limit: int) -> list[dict]
         source_agreement = 0.1 if "+" in match.get("source", "") else 0.0
         match = {**match, "first_stage_score": match.get("score")}
         match["score"] = (
-            RERANK_FS_WEIGHT * fs_norm[i] + overlap + 0.25 * title_overlap + source_agreement
+            RERANK_FS_WEIGHT * fs_norm[i]
+            + overlap
+            + 0.25 * title_overlap
+            + source_agreement
+            + RERANK_RECENCY_WEIGHT * recency_norm[i]
         )
         reranked.append(match)
     return sorted(reranked, key=lambda match: match["score"], reverse=True)[:limit]
@@ -1070,10 +1099,12 @@ def chat(
 
 
 def cli_filters(args) -> dict:
+    since = getattr(args, "since", None)
     return {
         "path": getattr(args, "path", None),
         "folder": getattr(args, "folder", None),
         "tags": getattr(args, "tag", None) or [],
+        "since": parse_since(since) if since else None,
     }
 
 
@@ -1614,6 +1645,34 @@ def selftest():
             {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
             {"tags": ["python"]},
         )
+        # P2-6: --since parsing and the modified_at filter.
+        assert parse_since("2026-01-01") == int(
+            datetime.datetime.strptime("2026-01-01", "%Y-%m-%d").timestamp()
+        )
+        assert parse_since("7d") <= int(time.time()) - 7 * 86400 + 2
+        assert parse_since("2w") <= int(time.time()) - 14 * 86400 + 2
+        cutoff = parse_since("2026-01-01")
+        assert metadata_matches(
+            {"path": "a.md", "folder": "", "tags": [], "modified_at": cutoff + 10}, {"since": cutoff}
+        )
+        assert not metadata_matches(
+            {"path": "a.md", "folder": "", "tags": [], "modified_at": cutoff - 10}, {"since": cutoff}
+        )
+        # Recency is a tiny additive tiebreak: with equal relevance the newer
+        # chunk scores exactly RERANK_RECENCY_WEIGHT higher, not enough to override
+        # a real first-stage or overlap gap.
+        recency = rerank_matches(
+            "graph search",
+            [
+                {"id": "old", "path": "A.md", "heading": "", "text": "graph search", "modified_at": 1000},
+                {"id": "new", "path": "A.md", "heading": "", "text": "graph search", "modified_at": 2000},
+            ],
+            2,
+        )
+        scored = {m["id"]: m["score"] for m in recency}
+        # old is rank 1 (fs_norm 1.0, recency_norm 0.0); new is rank 2 (fs 0.0, recency 1.0).
+        assert abs(scored["old"] - (RERANK_FS_WEIGHT + 1.0)) < 1e-9
+        assert abs(scored["new"] - (1.0 + RERANK_RECENCY_WEIGHT)) < 1e-9
         # P1-1a: --path is case-insensitive, like SQL LIKE, so a lowercase pattern
         # still matches a capitalized note name.
         assert like("Algorithms.md", "algorithm%")
@@ -1748,6 +1807,7 @@ def main():
         help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
     )
     q.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    q.add_argument("--since", help="Only chunks modified since, e.g. 30d, 2w, 12h, or 2026-01-31.")
     chat_cmd = sub.add_parser("chat")
     chat_cmd.add_argument("--limit", type=int, default=6)
     chat_cmd.add_argument("--candidates", type=int, default=DEFAULT_CANDIDATES)
@@ -1759,6 +1819,7 @@ def main():
         help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
     )
     chat_cmd.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    chat_cmd.add_argument("--since", help="Only chunks modified since, e.g. 30d, 2w, 12h, or 2026-01-31.")
     se = sub.add_parser("search")
     se.add_argument("query", nargs="+")
     se.add_argument("--limit", type=int, default=6)
@@ -1771,6 +1832,7 @@ def main():
         help="Obsidian tag filter, with or without #. Repeatable; a chunk matches if it has ANY of the tags (OR).",
     )
     se.add_argument("--search", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    se.add_argument("--since", help="Only chunks modified since, e.g. 30d, 2w, 12h, or 2026-01-31.")
     logs = sub.add_parser("logs")
     logs.add_argument("--limit", type=int, default=20)
     logs.add_argument("--id", type=int, help="Dump one stored query and its retrieved chunks.")

@@ -1,0 +1,640 @@
+"""Offline regression check exercising every module."""
+
+import datetime
+import ssl
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from vault_rag.config import SHARED_KEY_VARS, SHARED_URL_VARS, resolve_endpoint
+from vault_rag.text import (
+    chunk_id,
+    chunk_metadata,
+    extract_tags,
+    extract_wikilinks,
+    frontmatter_tags,
+    fts_query,
+    is_heading,
+    is_hidden_or_excluded,
+    keyword_terms,
+    markdown_chunks,
+    split_frontmatter,
+)
+from vault_rag.db import connect
+from vault_rag.relay import _truthy, is_retryable_error, sse_content, with_retries
+from vault_rag.retrieval import (
+    LINK_BOOST,
+    RERANK_FS_WEIGHT,
+    RERANK_RECENCY_WEIGHT,
+    apply_link_boost,
+    fts_search,
+    like,
+    merge_matches,
+    metadata_matches,
+    minmax_norm,
+    no_match_message,
+    parse_since,
+    rank_by_embedding,
+    rerank_matches,
+    resolve_links,
+)
+from vault_rag.index import rebuild_fts
+from vault_rag.logs import (
+    format_query_detail,
+    format_search_results,
+    log_query,
+    query_detail,
+    snippet,
+)
+from vault_rag.generate import chat_messages, conversation_query, sources_markdown
+from vault_rag.evals import eval_hit, eval_metrics, first_hit_rank
+from vault_rag.mcp_server import mcp_handle
+from vault_rag.schedule import cron_line, launchd_plist, parse_hhmm
+
+
+def selftest():
+    """Minimal regression check for chunking, schema migration, and vector ranking."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        note = root / "Algorithms.md"
+        note.write_text(
+            "# Search\nBinary search halves a sorted list.\n\n# Graphs\nBFS uses a queue.\n",
+            encoding="utf-8",
+        )
+        db = root / "test.sqlite3"
+        con = connect(db)
+        cols = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
+        assert {"embedding", "embedding_model"} <= cols
+        query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
+        assert {"question", "retrieval_question", "answer", "latency_ms"} <= query_cols
+        chunks = list(markdown_chunks(note, "Algorithms.md"))
+        assert chunks[0]["heading"] == "Search"
+        assert "halves" in chunks[0]["text"]
+        # Fence-aware chunking: a ``#`` line inside a code fence is not a heading
+        # and must not split the section (P0-1).
+        fenced = root / "Fenced.md"
+        fenced.write_text(
+            "# Real Heading\n"
+            "Intro line.\n"
+            "```sh\n"
+            "# shell comment, not a heading\n"
+            "#include <stdio.h>\n"
+            "echo hi\n"
+            "```\n"
+            "More text after the fence.\n",
+            encoding="utf-8",
+        )
+        fenced_chunks = list(markdown_chunks(fenced, "Fenced.md"))
+        assert len(fenced_chunks) == 1
+        assert fenced_chunks[0]["heading"] == "Real Heading"
+        assert "shell comment" in fenced_chunks[0]["text"]
+        assert not is_heading("#include <stdio.h>")
+        assert is_heading("## Real Heading")
+        # P2-3: a leading YAML frontmatter block is stripped from chunk text, its
+        # tags are parsed, and body citations keep real file line numbers.
+        fm_note = root / "Clip.md"
+        fm_note.write_text(
+            "---\n"
+            'title: "A Clip"\n'
+            "author:\n"
+            '  - "[[Someone]]"\n'
+            "tags:\n"
+            '  - "clippings"\n'
+            "  - reading\n"
+            "---\n"
+            "# Body Heading\n"
+            "The actual note content.\n",
+            encoding="utf-8",
+        )
+        fm_chunks = list(markdown_chunks(fm_note, "Clip.md"))
+        assert len(fm_chunks) == 1
+        assert fm_chunks[0]["heading"] == "Body Heading"
+        assert "title:" not in fm_chunks[0]["text"]
+        assert "The actual note content." in fm_chunks[0]["text"]
+        assert fm_chunks[0]["start_line"] == 9  # frontmatter is lines 1-8; body at 9
+        fm_text = fm_note.read_text(encoding="utf-8")
+        assert frontmatter_tags(split_frontmatter(fm_text.splitlines())[0]) == [
+            "clippings",
+            "reading",
+        ]
+        assert "clippings" in chunk_metadata("Clip.md", fm_text, 0)["tags"]
+        # Flow-list and scalar tag forms, and author's block list is not harvested.
+        assert frontmatter_tags(["tags: [a, b, c]"]) == ["a", "b", "c"]
+        assert frontmatter_tags(["tags: solo"]) == ["solo"]
+        assert split_frontmatter(["no frontmatter here"]) == ([], 1)
+        # An unterminated block is treated as ordinary content, not eaten.
+        assert split_frontmatter(["---", "title: x", "body"]) == ([], 1)
+        # P3-1: content-hash chunk ids are deterministic and depend on all three
+        # of path, heading, and text.
+        cid = chunk_id("A.md", "Search", "Binary search halves a list.")
+        assert cid == chunk_id("A.md", "Search", "Binary search halves a list.")
+        assert len(cid) == 16
+        assert cid != chunk_id("A.md", "Graphs", "Binary search halves a list.")
+        assert cid != chunk_id("B.md", "Search", "Binary search halves a list.")
+        assert cid != chunk_id("A.md", "Search", "Binary search halves a sorted list.")
+        # The id follows content, not position: adding a section above leaves the
+        # unchanged sections' ids intact (so their embeddings survive a re-chunk).
+        stable = root / "Stable.md"
+        stable.write_text("# One\nAlpha content.\n\n# Two\nBeta content.\n", encoding="utf-8")
+        before = {c["heading"]: c["id"] for c in markdown_chunks(stable, "Stable.md")}
+        stable.write_text(
+            "# Zero\nNew top section.\n\n# One\nAlpha content.\n\n# Two\nBeta content.\n",
+            encoding="utf-8",
+        )
+        after = {c["heading"]: c["id"] for c in markdown_chunks(stable, "Stable.md")}
+        assert before["One"] == after["One"] and before["Two"] == after["Two"]
+        assert "Zero" in after
+        # Hidden/excluded directories are skipped by the index scan (P0-2).
+        (root / ".trash").mkdir()
+        (root / ".trash" / "deleted.md").write_text("# Deleted\nold\n", encoding="utf-8")
+        (root / "Notes").mkdir()
+        (root / "Notes" / "keep.md").write_text("# Keep\nreal\n", encoding="utf-8")
+        scanned = [
+            p.relative_to(root).as_posix()
+            for p in sorted(root.rglob("*.md"))
+            if not is_hidden_or_excluded(p.relative_to(root), set())
+        ]
+        assert "Notes/keep.md" in scanned
+        assert ".trash/deleted.md" not in scanned
+        assert is_hidden_or_excluded(Path(".obsidian/app.md"), set())
+        assert is_hidden_or_excluded(Path("Template/boilerplate.md"), {"Template"})
+        assert not is_hidden_or_excluded(Path("Notes/note.md"), {"Template"})
+        con.execute(
+            """
+            INSERT INTO chunks
+              (id, path, heading, start_line, end_line, text,
+               folder, filename, tags, modified_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "Algorithms.md:1",
+                "Algorithms.md",
+                "Search",
+                1,
+                2,
+                "Binary search halves a sorted list.",
+                "",
+                "Algorithms.md",
+                "[]",
+                0,
+            ),
+        )
+        assert rebuild_fts(con) == 1
+        assert fts_query("what is binary search?") == '"binary" OR "search"'
+        assert fts_search(con, "binary search", 1)[0]["path"] == "Algorithms.md"
+        assert (
+            merge_matches(
+                [{"id": "a", "path": "A.md", "score": 0.0, "source": "vector"}],
+                [{"id": "a", "path": "A.md", "score": 0.0, "source": "keyword"}],
+                1,
+            )[0]["source"]
+            == "vector+keyword"
+        )
+        # P2-2: min-max normalizes the first-stage signal to [0, 1] so it blends
+        # with lexical overlap instead of being ~60x smaller.
+        assert minmax_norm([1.0, 3.0, 2.0]) == [0.0, 1.0, 0.5]
+        assert minmax_norm([5.0, 5.0]) == [0.0, 0.0]
+        # Word-boundary matching: "search" is a token in "vector search index" but
+        # not in "deep research notes" (the old substring test matched both).
+        assert "search" in set(keyword_terms("vector search index"))
+        assert "search" not in set(keyword_terms("deep research notes"))
+        # Lexical overlap still rescues a strong exact match from a middling
+        # first-stage rank: the exact hit at rank 2 outranks the non-match at rank 1.
+        rescued = rerank_matches(
+            "binary search",
+            [
+                {"id": "top", "path": "A.md", "heading": "", "text": "graph traversal"},
+                {"id": "hit", "path": "B.md", "heading": "", "text": "binary search halves a list"},
+                {"id": "bot", "path": "C.md", "heading": "", "text": "hash tables"},
+            ],
+            1,
+        )
+        assert rescued[0]["id"] == "hit"
+        docs = [
+            {"path": "Search.md", "embedding": [1.0, 0.0]},
+            {"path": "Graphs.md", "embedding": [0.0, 1.0]},
+        ]
+        assert rank_by_embedding([0.9, 0.1], docs, 1)[0]["path"] == "Search.md"
+        history = [("what are my binary search notes?", "Binary search halves a sorted list.")]
+        # P2-5: a pronoun follow-up folds in the prior question for retrieval.
+        assert conversation_query(history, "what is its complexity?") == (
+            "what are my binary search notes? what is its complexity?"
+        )
+        # A shared-term continuation also keeps the prior context.
+        assert conversation_query(history, "show me more binary search variants") == (
+            "what are my binary search notes? show me more binary search variants"
+        )
+        # A topic switch (no pronoun, no term overlap) retrieves on its own so
+        # stale terms do not leak in.
+        assert conversation_query(history, "how do I reload my zsh configuration?") == (
+            "how do I reload my zsh configuration?"
+        )
+        assert conversation_query([], "first question") == "first question"
+        messages = chat_messages(
+            "what is its complexity?",
+            [
+                {
+                    "path": "Algorithms.md",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "text": "Binary search is O(log n).",
+                }
+            ],
+            history,
+        )
+        assert "Conversation so far" in messages[-1]["content"]
+        assert "Current vault context" in messages[-1]["content"]
+        assert "only the current vault context" in messages[0]["content"]
+        source_text = sources_markdown(
+            [{"path": "Algorithms.md", "heading": "Search", "start_line": 1, "end_line": 2}]
+        )
+        assert "[1] Algorithms.md:1-2 - Search" in source_text
+        # P1-5: search/logs formatting helpers.
+        assert snippet("a  b\n\nc") == "a b c"
+        assert snippet("x" * 200, 10).endswith("…") and len(snippet("x" * 200, 10)) == 10
+        rendered = format_search_results(
+            [
+                {
+                    "path": "A.md",
+                    "heading": "Search",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "score": 0.5,
+                    "source": "vector+keyword",
+                    "text": "Binary  search\nhalves a list.",
+                }
+            ]
+        )
+        assert "1\t0.500\tvector+keyword\tA.md:1-2  Search" in rendered
+        assert "Binary search halves a list." in rendered
+        assert format_search_results([]) == "No chunks matched."
+        assert extract_tags("# Search\nUse #algorithm and #cs/search") == [
+            "algorithm",
+            "cs/search",
+        ]
+        # Tags inside code fences are not Obsidian tags (P0-1).
+        assert extract_tags("```c\n#include <stdio.h>\n#define X 1\n```\nSee #realtag here.") == [
+            "realtag"
+        ]
+        assert metadata_matches(
+            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
+            {"path": "Tricks/%", "folder": "Tricks", "tags": ["shell"]},
+        )
+        assert not metadata_matches(
+            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
+            {"tags": ["python"]},
+        )
+        # P2-6: --since parsing and the modified_at filter.
+        assert parse_since("2026-01-01") == int(
+            datetime.datetime.strptime("2026-01-01", "%Y-%m-%d").timestamp()
+        )
+        assert parse_since("7d") <= int(time.time()) - 7 * 86400 + 2
+        assert parse_since("2w") <= int(time.time()) - 14 * 86400 + 2
+        cutoff = parse_since("2026-01-01")
+        assert metadata_matches(
+            {"path": "a.md", "folder": "", "tags": [], "modified_at": cutoff + 10},
+            {"since": cutoff},
+        )
+        assert not metadata_matches(
+            {"path": "a.md", "folder": "", "tags": [], "modified_at": cutoff - 10},
+            {"since": cutoff},
+        )
+        # Recency is a tiny additive tiebreak: with equal relevance the newer
+        # chunk scores exactly RERANK_RECENCY_WEIGHT higher, not enough to override
+        # a real first-stage or overlap gap.
+        recency = rerank_matches(
+            "graph search",
+            [
+                {
+                    "id": "old",
+                    "path": "A.md",
+                    "heading": "",
+                    "text": "graph search",
+                    "modified_at": 1000,
+                },
+                {
+                    "id": "new",
+                    "path": "A.md",
+                    "heading": "",
+                    "text": "graph search",
+                    "modified_at": 2000,
+                },
+            ],
+            2,
+        )
+        scored = {m["id"]: m["score"] for m in recency}
+        # old is rank 1 (fs_norm 1.0, recency_norm 0.0); new is rank 2 (fs 0.0, recency 1.0).
+        assert abs(scored["old"] - (RERANK_FS_WEIGHT + 1.0)) < 1e-9
+        assert abs(scored["new"] - (1.0 + RERANK_RECENCY_WEIGHT)) < 1e-9
+        # P2-4: wikilink extraction, resolution, and neighbor boost.
+        assert extract_wikilinks(
+            "See [[Graphs]] and [[Trees|tree notes]] and [[CodingProblems#Heading]]."
+        ) == ["Graphs", "CodingProblems", "Trees"]
+        # Comma-bearing array literals are dropped; fenced code is stripped first.
+        assert extract_wikilinks("[[Graphs]] and [[1, 2]] and [[r0, c0]]") == ["Graphs"]
+        assert extract_wikilinks("```\n[[1,3]]\n```\n[[Trees]]") == ["Trees"]
+        con.execute(
+            """
+            INSERT INTO chunks
+              (id, path, heading, start_line, end_line, text,
+               folder, filename, tags, modified_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "Graphs.md:1",
+                "Graphs.md",
+                "Graphs",
+                1,
+                2,
+                "BFS uses a queue.",
+                "",
+                "Graphs.md",
+                "[]",
+                0,
+            ),
+        )
+        con.execute(
+            "INSERT INTO links (src_path, target) VALUES (?, ?)", ("Algorithms.md", "Graphs")
+        )
+        con.execute(
+            "INSERT INTO links (src_path, target) VALUES (?, ?)", ("Algorithms.md", "Algorithms")
+        )
+        # 'Graphs' resolves to Graphs.md; the 'Algorithms' self-link is excluded.
+        assert resolve_links(con, ["Algorithms.md"]) == {"Graphs.md"}
+        boosted = apply_link_boost(
+            con,
+            [
+                {"path": "Algorithms.md", "source": "vector"},
+                {"path": "Graphs.md", "source": "keyword"},
+            ],
+            seed=1,
+        )
+        assert "link" in boosted[1]["source"] and "link" not in boosted[0]["source"]
+        # The reranker turns the link tag into a bounded score bump.
+        assert LINK_BOOST > 0
+        # P1-1a: --path is case-insensitive, like SQL LIKE, so a lowercase pattern
+        # still matches a capitalized note name.
+        assert like("Algorithms.md", "algorithm%")
+        assert like("Recipes/shell-recipes.md", "tricks/%")
+        assert not like("Algorithms.md", "graph%")
+        # P1-1b: repeated --tag values are OR'd — a chunk with any wanted tag matches.
+        assert metadata_matches(
+            {"path": "x.md", "folder": "", "tags": ["shell"]},
+            {"tags": ["python", "shell"]},
+        )
+        # P1-1c: an empty index and filters-matched-nothing are distinct messages.
+        empty_db = connect(root / "empty.sqlite3")
+        assert "index" in no_match_message(empty_db, None)
+        assert "filters" in no_match_message(con, {"path": "Zzz%"})
+        assert "question" in no_match_message(con, None)
+        qid = log_query(
+            con,
+            "binary search?",
+            1,
+            1,
+            "vector",
+            [
+                {
+                    "id": "Algorithms.md:1",
+                    "path": "Algorithms.md",
+                    "heading": "Search",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "distance": 0.1,
+                }
+            ],
+            "Binary search halves a sorted list.",
+            0.01,
+            "expanded binary search?",
+        )
+        assert (
+            con.execute("SELECT COUNT(*) FROM query_matches WHERE query_id = ?", (qid,)).fetchone()[
+                0
+            ]
+            == 1
+        )
+        logged = con.execute(
+            "SELECT retrieval_question FROM queries WHERE id = ?", (qid,)
+        ).fetchone()[0]
+        assert logged == "expanded binary search?"
+        # P1-5: `logs --id N` renders one stored query and its matches.
+        detail = query_detail(db, qid)
+        assert detail is not None
+        detail_text = format_query_detail(*detail)
+        assert f"query {qid}" in detail_text
+        assert "question:  binary search?" in detail_text
+        assert "retrieval: expanded binary search?" in detail_text
+        assert "Algorithms.md:1-2" in detail_text
+        assert "Binary search halves a sorted list." in detail_text
+        assert query_detail(db, 999999) is None
+        assert eval_hit(
+            {"expected_paths": ["Algorithms.md"]}, [{"path": "Algorithms.md", "id": "x"}]
+        )
+        assert not eval_hit(
+            {"expected_paths": ["Graphs.md"]}, [{"path": "Algorithms.md", "id": "x"}]
+        )
+        # P2-1: first-hit rank and hit-rate@k / MRR metrics.
+        assert (
+            first_hit_rank(
+                {"expected_paths": ["A.md"]},
+                [{"path": "B.md", "id": "x"}, {"path": "A.md", "id": "y"}],
+            )
+            == 2
+        )
+        assert first_hit_rank({"expected_paths": ["Z.md"]}, [{"path": "A.md", "id": "x"}]) == 0
+        assert (
+            first_hit_rank(
+                {"expected_paths": [], "expected_chunk_ids": ["c1"]},
+                [{"path": "A.md", "id": "c1"}],
+            )
+            == 1
+        )
+        metrics = eval_metrics([1, 2, 0, 0])
+        assert metrics["n"] == 4 and metrics["hits"] == 2
+        assert abs(metrics["hit_rate"] - 0.5) < 1e-9
+        assert abs(metrics["mrr"] - (1 + 0.5) / 4) < 1e-9
+        assert eval_metrics([])["mrr"] == 0.0 and eval_metrics([])["hit_rate"] == 0.0
+        # P1-4: transient relay errors retry with backoff, then succeed. Sleep is
+        # stubbed so the test does not actually wait.
+        no_sleep = lambda _s: None
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.HTTPError("u", 503, "overloaded", {}, None)
+            return {"ok": True}
+
+        assert with_retries(flaky, backoff=(0, 0), sleep=no_sleep) == {"ok": True}
+        assert len(calls) == 3
+        # A non-retryable status (400) fails immediately without retrying.
+        tries = []
+
+        def bad_request():
+            tries.append(1)
+            raise urllib.error.HTTPError("u", 400, "bad", {}, None)
+
+        try:
+            with_retries(bad_request, backoff=(0, 0), sleep=no_sleep)
+            assert False, "expected HTTPError to propagate"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+        assert len(tries) == 1
+        # A retryable status that never recovers re-raises the last error.
+        persistent = []
+
+        def always_503():
+            persistent.append(1)
+            raise urllib.error.HTTPError("u", 503, "overloaded", {}, None)
+
+        try:
+            with_retries(always_503, backoff=(0, 0), sleep=no_sleep)
+            assert False, "expected HTTPError after exhausting retries"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+        assert len(persistent) == 3
+        assert is_retryable_error(TimeoutError())
+        assert is_retryable_error(urllib.error.URLError(TimeoutError()))
+        assert is_retryable_error(urllib.error.HTTPError("u", 429, "slow", {}, None))
+        assert not is_retryable_error(urllib.error.HTTPError("u", 404, "gone", {}, None))
+        assert not is_retryable_error(urllib.error.URLError(ssl.SSLCertVerificationError()))
+        # P3-2: SSE delta parsing and the RAG_STREAM toggle.
+        assert sse_content('data: {"choices":[{"delta":{"content":"Hel"}}]}') == "Hel"
+        assert sse_content('data: {"choices":[{"delta":{"content":"lo"}}]}') == "lo"
+        assert sse_content("data: [DONE]") is None
+        assert sse_content(": keepalive comment") is None
+        assert sse_content('data: {"choices":[{"delta":{"role":"assistant"}}]}') is None
+        assert sse_content("data: not json") is None
+        # Reassembling deltas reconstructs the full message.
+        events = [
+            'data: {"choices":[{"delta":{"content":"Bin"}}]}',
+            'data: {"choices":[{"delta":{"content":"ary"}}]}',
+            "data: [DONE]",
+        ]
+        assert "".join(d for d in map(sse_content, events) if d) == "Binary"
+        assert _truthy("1") and _truthy("true") and _truthy("yes") and _truthy("on")
+        assert not _truthy("0") and not _truthy("false") and not _truthy("") and not _truthy("off")
+        # Endpoint resolution: service-specific var wins, shared var is the fallback,
+        # trailing slash trimmed, and missing config raises a clear error.
+        embed_vars = (
+            ("RAG_EMBED_BASE_URL",) + SHARED_URL_VARS,
+            ("RAG_EMBED_API_KEY",) + SHARED_KEY_VARS,
+        )
+        assert resolve_endpoint(
+            {"RAG_EMBED_BASE_URL": "https://embed/", "RAG_API_KEY": "k"}, *embed_vars, "embedding"
+        ) == ("https://embed", "k")
+        chat_vars = (
+            ("RAG_CHAT_BASE_URL",) + SHARED_URL_VARS,
+            ("RAG_CHAT_API_KEY",) + SHARED_KEY_VARS,
+        )
+        assert resolve_endpoint(
+            {"RAG_BASE_URL": "https://relay", "OPENAI_API_KEY": "sk"}, *chat_vars, "chat"
+        ) == ("https://relay", "sk")
+        try:
+            resolve_endpoint({}, *embed_vars, "embedding")
+            assert False, "expected SystemExit on missing config"
+        except SystemExit:
+            pass
+        # P3-3: MCP JSON-RPC dispatch (pure; no stdio, no relay).
+        init = mcp_handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            con,
+            root,
+        )
+        assert init["result"]["protocolVersion"] == "2025-06-18"
+        assert "tools" in init["result"]["capabilities"]
+        assert init["result"]["serverInfo"]["name"] == "vault-rag"
+        # An older client version is echoed back (honored) per the spec.
+        assert (
+            mcp_handle(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"},
+                },
+                con,
+                root,
+            )["result"]["protocolVersion"]
+            == "2024-11-05"
+        )
+        # Notifications get no reply.
+        assert (
+            mcp_handle({"jsonrpc": "2.0", "method": "notifications/initialized"}, con, root) is None
+        )
+        # tools/list advertises both tools with object input schemas.
+        listed = mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, con, root)
+        assert {t["name"] for t in listed["result"]["tools"]} == {"search", "get_note"}
+        assert all(t["inputSchema"]["type"] == "object" for t in listed["result"]["tools"])
+        # ping -> {}, unknown method -> -32601, unknown tool -> -32602.
+        assert mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "ping"}, con, root)["result"] == {}
+        assert (
+            mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "nope"}, con, root)["error"]["code"]
+            == -32601
+        )
+        assert (
+            mcp_handle(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "bogus", "arguments": {}},
+                },
+                con,
+                root,
+            )["error"]["code"]
+            == -32602
+        )
+        # get_note reads only indexed paths: a traversal path is rejected as isError.
+        assert (
+            mcp_handle(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "get_note", "arguments": {"path": "../secret.md"}},
+                },
+                con,
+                root,
+            )["result"]["isError"]
+            is True
+        )
+        # get_note returns the requested line range of an indexed note.
+        (root / "McpNote.md").write_text("line one\nline two\nline three\n", encoding="utf-8")
+        con.execute("INSERT INTO files (path, hash) VALUES (?, ?)", ("McpNote.md", "h"))
+        note_result = mcp_handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_note",
+                    "arguments": {"path": "McpNote.md", "start_line": 2, "end_line": 3},
+                },
+            },
+            con,
+            root,
+        )["result"]
+        assert note_result["isError"] is False
+        assert "line two" in note_result["content"][0]["text"]
+        assert "line one" not in note_result["content"][0]["text"]
+        # Scheduled-index helpers (pure; no launchctl/filesystem side effects).
+        assert parse_hhmm("23:00") == (23, 0)
+        assert parse_hhmm("9:30") == (9, 30)
+        for bad in ("24:00", "12:60", "nope", "1200"):
+            try:
+                parse_hhmm(bad)
+                assert False, f"expected SystemExit for {bad!r}"
+            except SystemExit:
+                pass
+        plist = launchd_plist(Path("/x/daily-index.sh"), 23, 0)
+        assert "com.vault-rag.daily-index" in plist
+        assert "<integer>23</integer>" in plist and "/x/daily-index.sh" in plist
+        assert cron_line(Path("/x/daily-index.sh"), 7, 5) == "5 7 * * * /x/daily-index.sh"

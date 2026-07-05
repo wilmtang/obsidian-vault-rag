@@ -17,3 +17,7 @@ dependencies = [
 # dependency environment — it does not try to build/install the project itself.
 [tool.uv]
 package = false
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [".venv"]

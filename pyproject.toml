@@ -1,0 +1,19 @@
+# Copyright (C) 2026 wilmtang <wilm.tang@outlook.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[project]
+name = "vault-rag"
+version = "0.1.0"
+description = "Tiny local retrieval-augmented generation over a folder of Markdown (Obsidian) notes: hybrid retrieval, cited answers, and an MCP server."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "wilmtang", email = "wilm.tang@outlook.com" }]
+dependencies = [
+    "sqlite-vec==0.1.9",
+    "certifi>=2024.2.2",
+]
+
+# This is a single-script tool, not an installable library, so uv only manages the
+# dependency environment — it does not try to build/install the project itself.
+[tool.uv]
+package = false

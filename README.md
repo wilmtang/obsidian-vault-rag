@@ -3,13 +3,17 @@
 Tiny local RAG for the iCloud Obsidian vault.
 
 ```bash
-cd ~/Dev/obsidian-vault-rag
-/opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python rag.py index
-python rag.py ask "what are my notes about binary search?"
+# Dependencies are managed with uv (https://docs.astral.sh/uv/).
+uv sync                        # create .venv and install sqlite-vec + certifi from uv.lock
+cp .env.example .env           # then fill in your endpoint + API key
+uv run python rag.py index
+uv run python rag.py ask "what are my notes about binary search?"
 ```
+
+`sqlite-vec` is a loadable SQLite extension, so it needs a Python whose `sqlite3`
+can load extensions. If `index` reports that it cannot, point uv at one (see
+[Python And sqlite-vec](#python-and-sqlite-vec)). Plain `pip` also works:
+`pip install -r requirements.txt`.
 
 The short version:
 
@@ -933,39 +937,34 @@ turns off token streaming in `ask`/`chat` and buffers the answer (rendered with
 
 ## Python And sqlite-vec
 
-`sqlite-vec` is a SQLite extension. The Python `sqlite3` module must expose
-`load_extension`.
-
-On this machine:
-
-```text
-default python3: cannot load SQLite extensions
-Homebrew python@3.14: can load SQLite extensions
-```
-
-Use the repo venv:
-
-```bash
-cd ~/Dev/obsidian-vault-rag
-/opt/homebrew/opt/python@3.14/bin/python3.14 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-Then run:
-
-```bash
-python rag.py index
-python rag.py ask "question"
-```
-
-If you see:
+`sqlite-vec` is a loadable SQLite extension, so the Python running this tool must
+have a `sqlite3` module built with extension loading enabled. Some Python builds
+ship with it disabled — if so you will see:
 
 ```text
 This Python sqlite3 cannot load extensions
 ```
 
-you are using the wrong Python for sqlite-vec.
+Dependencies (and the interpreter) are managed with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync                 # resolves and installs from uv.lock into .venv
+uv run python rag.py index
+```
+
+`uv sync` creates `.venv` and installs `sqlite-vec` and `certifi` from the pinned
+`uv.lock`. If the interpreter uv selects cannot load extensions, point uv at one
+that can (for example a Homebrew or pyenv Python) and re-sync:
+
+```bash
+uv venv --python /path/to/extension-capable/python
+uv sync
+```
+
+Prefer `pip`? `python -m venv .venv && pip install -r requirements.txt` works the
+same way, as long as that Python can load extensions. `pyproject.toml` +
+`uv.lock` are the source of truth for dependencies; `requirements.txt` mirrors
+them for pip users.
 
 ## TLS Fallback
 

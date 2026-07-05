@@ -776,12 +776,45 @@ Register it with Claude Code by pointing at the repo's venv Python and
 claude mcp add vault-rag -- /ABS/PATH/.venv/bin/python /ABS/PATH/rag.py mcp
 ```
 
-The absolute venv path matters: `sqlite-vec` needs the Homebrew Python that can
-load SQLite extensions (the system `python3` cannot — see
+The absolute venv path matters: `sqlite-vec` needs a Python build that can load
+SQLite extensions (some system Python builds cannot — see
 [Python And sqlite-vec](#python-and-sqlite-vec)). Credentials and the index are
 read from the repo-local `.env` and `vault-rag.sqlite3`, both resolved next to
 `rag.py`, so the absolute path is all the client needs — the working directory it
 is launched from does not matter.
+
+### Setup steps
+
+```bash
+# 1. Make sure the index is built and current (the server reads it, never writes).
+python rag.py index
+
+# 2. Make sure .env has the embedding relay config (search embeds the query).
+#    See "Config And Secrets" for the variables.
+
+# 3. Register the server with Claude Code, using absolute paths to the venv
+#    Python and rag.py (choose a scope: --scope local | user | project).
+claude mcp add vault-rag -- /ABS/PATH/.venv/bin/python /ABS/PATH/rag.py mcp
+
+# 4. Verify it connected and its tools are visible.
+claude mcp list         # or run /mcp inside a Claude Code session
+```
+
+You do not launch the server yourself — Claude Code spawns `rag.py mcp` on demand
+per session and stops it when the session ends. To share the server with anyone
+who clones the repo, use `--scope project`, which writes a committed `.mcp.json`:
+
+```json
+{ "mcpServers": { "vault-rag": {
+    "command": "/ABS/PATH/.venv/bin/python",
+    "args": ["/ABS/PATH/rag.py", "mcp"] } } }
+```
+
+Once connected, the tools appear to the model as `mcp__vault-rag__search` and
+`mcp__vault-rag__get_note`; the model calls them on its own when a request looks
+like it needs the vault, or when you ask it to search explicitly. Other
+MCP-capable clients (Claude Desktop, etc.) use the same command/args in their own
+config format.
 
 ### Why hand-rolled, not the SDK
 

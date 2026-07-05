@@ -1,0 +1,25 @@
+{"question":"how do I locate an element in a sorted list in logarithmic time?","expected_paths":["binary-search.md"]}
+{"question":"why does the midpoint calculation overflow and how do I avoid it?","expected_paths":["binary-search.md"]}
+{"question":"which sorting algorithm partitions the array around a pivot?","expected_paths":["quicksort.md"]}
+{"question":"what makes a divide-and-conquer sort degrade to quadratic time?","expected_paths":["quicksort.md"]}
+{"question":"my WHERE clause is doing a sequential scan and the query is slow","expected_paths":["postgres-indexing.md"]}
+{"question":"when does a composite index actually get used by the planner?","expected_paths":["postgres-indexing.md"]}
+{"question":"how does the database recover to a consistent state after a crash?","expected_paths":["sqlite-wal.md"]}
+{"question":"how can I let many readers run at the same time as a writer?","expected_paths":["sqlite-wal.md"]}
+{"question":"how do two containers on the same host talk to each other by name?","expected_paths":["docker-networking.md"]}
+{"question":"what is the smallest thing I can deploy to a cluster?","expected_paths":["kubernetes-pods.md"]}
+{"question":"how does a single thread run many I/O tasks concurrently?","expected_paths":["python-asyncio.md"]}
+{"question":"what compile-time rule prevents data races and use-after-free?","expected_paths":["rust-ownership.md"]}
+{"question":"how do I squash and reword commits before opening a PR?","expected_paths":["git-rebase.md"]}
+{"question":"how do I split my terminal into panes that survive a disconnect?","expected_paths":["tmux-basics.md"]}
+{"question":"which sort is stable and guarantees n log n but needs extra memory to merge?","expected_paths":["merge-sort.md"]}
+{"question":"in InnoDB, why does a secondary index need a second lookup to fetch the row?","expected_paths":["mysql-indexing.md"]}
+{"question":"how does the choice of clustered primary key change how rows are stored on disk?","expected_paths":["mysql-indexing.md"]}
+{"question":"how do lightweight threads communicate by passing messages over channels?","expected_paths":["go-goroutines.md"]}
+{"question":"which concurrency model actually runs in parallel across multiple cores?","expected_paths":["go-goroutines.md"]}
+{"question":"how can a routine recall results it worked out before to avoid repeating the same effort?","expected_paths":["memoization.md"]}
+{"question":"if a purchase message arrives more than once, why does the shopper get charged only a single amount?","expected_paths":["idempotency.md"]}
+{"question":"how do I reveal unreleased functionality to a tiny fraction of people and pull it back at once if trouble appears?","expected_paths":["feature-flags.md"]}
+{"question":"how should renewed attempts on a faltering dependency spread ever wider apart with a little randomness mixed in?","expected_paths":["retry-backoff.md"]}
+{"question":"what status should a rate-limited caller see and how long must it pause?","expected_paths":["http-status-codes.md"]}
+{"question":"how is a signed bearer credential checked using a shared secret with HS256?","expected_paths":["jwt-auth.md"]}

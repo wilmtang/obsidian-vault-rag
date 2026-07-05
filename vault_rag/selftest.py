@@ -532,7 +532,7 @@ def selftest():
             ("RAG_CHAT_API_KEY",) + SHARED_KEY_VARS,
         )
         assert resolve_endpoint(
-            {"RAG_BASE_URL": "https://relay", "OPENAI_API_KEY": "sk"}, *chat_vars, "chat"
+            {"RAG_BASE_URL": "https://relay", "RAG_API_KEY": "sk"}, *chat_vars, "chat"
         ) == ("https://relay", "sk")
         try:
             resolve_endpoint({}, *embed_vars, "embedding")

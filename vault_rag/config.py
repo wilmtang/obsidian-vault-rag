@@ -62,12 +62,12 @@ OVERLAP = int(os.environ.get("RAG_CHUNK_OVERLAP", "300"))
 DEFAULT_CANDIDATES = int(os.environ.get("RAG_CANDIDATES", "30"))
 
 # Endpoint resolution. One OpenAI-compatible endpoint can serve both embeddings
-# and chat (set RAG_BASE_URL + one of the key variables), or the two can point at
-# different providers via RAG_EMBED_BASE_URL / RAG_CHAT_BASE_URL and matching
+# and chat (set RAG_BASE_URL + RAG_API_KEY), or the two can point at different
+# providers via RAG_EMBED_BASE_URL / RAG_CHAT_BASE_URL and matching
 # RAG_EMBED_API_KEY / RAG_CHAT_API_KEY. The service-specific variable wins; the
-# shared one is the fallback.
-SHARED_URL_VARS = ("RAG_BASE_URL", "OPENAI_BASE_URL", "PROXY_URL")
-SHARED_KEY_VARS = ("RAG_API_KEY", "LITELLM_MASTER_KEY", "OPENAI_API_KEY", "API_KEY")
+# shared RAG_BASE_URL / RAG_API_KEY is the fallback.
+SHARED_URL_VARS = ("RAG_BASE_URL",)
+SHARED_KEY_VARS = ("RAG_API_KEY",)
 
 
 def _first_env(env: dict, names) -> str | None:

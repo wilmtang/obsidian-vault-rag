@@ -36,10 +36,23 @@ Markdown notes  →  SQLite chunks + embeddings  →  hybrid retrieval  →  cit
 
 ```bash
 uv sync                        # create .venv and install deps from uv.lock
-cp .env.example .env           # set your endpoint + API key (and vault path)
+cp .env.example .env           # then edit — see the minimum config below
 uv run python rag.py index     # chunk + embed the vault
 uv run python rag.py ask "what are my notes about binary search?"
 ```
+
+The minimum `.env` is three variables — one OpenAI-compatible endpoint that
+serves both embeddings and chat, its key, and the vault to index:
+
+```bash
+RAG_BASE_URL="https://your-openai-compatible-endpoint/v1"
+RAG_API_KEY="YOUR_API_KEY_HERE"
+RAG_VAULT="/path/to/your/obsidian/vault"
+```
+
+That's enough to run `index` and `ask`. Everything else in `.env.example` —
+split embedding/chat providers, model names, chunking and retrieval knobs — is
+optional and has sensible defaults; see [Config And Secrets](#config-and-secrets).
 
 `sqlite-vec` is a loadable SQLite extension, so it needs a Python whose `sqlite3`
 can load extensions; if `index` reports that it cannot, see
@@ -88,6 +101,73 @@ The model is instructed to answer only from the provided context and cite chunks
 like `[1]`, `[2]`, etc. Printing the sources under the answer means those
 citations resolve to real notes instead of dangling — the same footer `chat`
 prints.
+
+## Retrieval Quality
+
+Retrieval quality is measured on a **self-contained synthetic corpus** committed
+under `evals/fixtures/` — 19 generic technical notes (algorithms, databases, infra,
+languages, distributed-systems patterns) and 25 natural-language questions. The
+corpus ships with the repo so anyone can reproduce the numbers; it contains no
+personal notes.
+
+What the benchmark does, end to end:
+
+1. Index the fixture vault into a throwaway SQLite database (never your real index).
+2. For each question, run the **same retrieval path as `ask`** — embed the query,
+   retrieve, rerank — but stop before the chat model. The eval measures whether the
+   evidence was surfaced, since generation can't recover from a bad retrieval.
+3. Record the rank of the first chunk whose note matches the expected answer, and
+   report hit-rate@k and MRR across all three retrieval modes.
+
+The question set is deliberately adversarial in two ways. It **pairs semantically
+adjacent notes** (merge sort vs. quicksort, Postgres vs. MySQL/InnoDB indexing,
+Python asyncio vs. Go goroutines) so a hit requires discriminating between
+neighbors. And it includes **pure paraphrases** — questions worded with almost no
+literal token overlap with their target note (e.g. "if a purchase message arrives
+more than once, why is the shopper charged only once?" → `idempotency.md`) — which
+lexical search cannot match by keyword.
+
+Measured on the fixture corpus (chat model unused here;
+`text-multilingual-embedding-002` embeddings, `candidates=30`):
+
+| Mode | hit-rate@1 | MRR@1 | hit-rate@3 | MRR@3 |
+|---|---|---|---|---|
+| vector | 100% | 1.000 | 100% | 1.000 |
+| hybrid | 96% | 0.960 | 100% | 0.973 |
+| keyword | 92% | 0.920 | 96% | 0.933 |
+
+- **hit-rate@k** — fraction of questions whose correct note appears in the top *k*.
+- **MRR@k** — mean of `1/rank` of the first correct note (1.000 = always ranked first).
+
+What the numbers show, honestly:
+
+- **Keyword-only is brittle.** It misses the paraphrase questions outright — with no
+  shared tokens, BM25 never retrieves the target and lands on an unrelated note
+  (the "purchase message" question resolves to `kubernetes-pods.md`). This is the
+  classic lexical gap, and it's exactly what the semantic arm exists to close.
+- **Vector is strong on a corpus this clean.** The embedding model separates every
+  adjacent pair and handles the paraphrases, so it tops the table here.
+- **Hybrid is the robust choice, not the top-scorer.** It recovers keyword's
+  paraphrase misses (reaching 100% hit-rate@3) without depending on either signal
+  alone. It trails vector's MRR by a hair because keyword votes occasionally
+  reshuffle the rank-1 slot — visible as the one hybrid miss at k=1 that becomes a
+  hit at k=3. On a larger, noisier, or more jargon-heavy vault, where exact-token
+  matches matter more, that keyword arm is what keeps hybrid ahead of pure vector.
+
+So the benchmark's value is a **regression floor**: run it before and after a
+chunking, embedding, or reranker change and these numbers must hold. It proves the
+pipeline discriminates and closes the lexical gap — not that retrieval is infallible
+at scale.
+
+Reproduce it with the committed harness (uses only `RAG_BASE_URL` / `RAG_API_KEY`):
+
+```bash
+./evals/run_fixture_eval.sh        # top-k=3 by default, all three modes
+K=1 ./evals/run_fixture_eval.sh    # strict: correct note must rank first
+```
+
+To benchmark against your **own** vault instead, point `rag.py eval` at a question
+set you write in the same JSONL format — see [Retrieval Evals](#retrieval-evals).
 
 ## System Design
 
@@ -932,19 +1012,11 @@ RAG_API_KEY="..."
 
 Embeddings and chat can also point at **different** providers — for example a
 local embedding server plus a hosted chat model. A service-specific variable wins
-over the shared one:
+over the shared `RAG_BASE_URL` / `RAG_API_KEY`:
 
 ```bash
 RAG_EMBED_BASE_URL / RAG_EMBED_API_KEY   # embeddings only
 RAG_CHAT_BASE_URL  / RAG_CHAT_API_KEY    # chat only
-```
-
-For the shared URL and key, the first non-empty of each list is used, so common
-provider variable names work out of the box:
-
-```text
-URL: RAG_BASE_URL, OPENAI_BASE_URL, PROXY_URL
-KEY: RAG_API_KEY, LITELLM_MASTER_KEY, OPENAI_API_KEY, API_KEY
 ```
 
 ### Vault, database, and models

@@ -1002,6 +1002,37 @@ python rag.py index --force
 
 Add a watcher only if manually re-running this becomes annoying.
 
+### Scheduled indexing
+
+To keep the index fresh without remembering to run it, install a daily job:
+
+```bash
+python rag.py schedule                 # daily at 23:00
+python rag.py schedule --time 07:30    # pick a time (24-hour HH:MM)
+python rag.py schedule --dry-run       # print what it would create, change nothing
+python rag.py schedule --uninstall     # remove the job
+```
+
+The command prints every file and command it creates. On macOS it installs a
+launchd LaunchAgent and loads it:
+
+```text
+Scheduled the daily index at 23:00 (macOS launchd).
+
+Created / added:
+  plist:  ~/Library/LaunchAgents/com.vault-rag.daily-index.plist
+  runs:   /bin/bash /ABS/PATH/scripts/daily-index.sh
+  loaded: launchctl load -w ~/Library/LaunchAgents/com.vault-rag.daily-index.plist
+```
+
+On other platforms it prints a ready-to-install `cron` line instead of touching
+your crontab. Either way the schedule points at the self-contained wrapper
+[`scripts/daily-index.sh`](scripts/daily-index.sh), which handles concurrency
+(an atomic `mkdir` lock so a slow run never overlaps the next) and writes a
+timestamped log under `~/.local/state/vault-rag/logs` (override with
+`RAG_LOG_DIR`). The wrapper derives the repo path from its own location, so it
+runs correctly no matter where the scheduler invokes it from.
+
 ## Verification
 
 Local self-check:

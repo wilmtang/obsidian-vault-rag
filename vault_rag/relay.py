@@ -1,3 +1,5 @@
+# Copyright (C) 2026 wilmtang <wilm.tang@outlook.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """HTTP to the OpenAI-compatible relay: TLS, retries, streaming, embeddings."""
 
 import json

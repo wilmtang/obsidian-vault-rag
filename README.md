@@ -758,16 +758,19 @@ making vault retrieval a *native* capability: the agent calls a tool, gets
 structured evidence back, and decides what to read next — no subprocess, no
 text-scraping.
 
-Start it:
+It is a **stdio** server, not a long-running daemon. You do not start it by hand:
+the MCP client (Claude Code, etc.) launches `rag.py mcp` as a child process on
+demand, exchanges newline-delimited JSON-RPC 2.0 messages over stdin/stdout
+(`initialize`, `tools/list`, `tools/call`), and stops it when the session ends.
+Registering it is all that is needed. Running the command directly just blocks
+waiting for JSON-RPC on stdin, which is only useful for manual testing:
 
 ```bash
 python rag.py mcp
 ```
 
-It speaks JSON-RPC 2.0 over stdio (one newline-delimited message per line): the
-client launches the process, sends `initialize`, `tools/list`, `tools/call`, and
-the server replies on stdout. Register it with Claude Code by pointing at the
-repo's venv Python and `rag.py mcp`:
+Register it with Claude Code by pointing at the repo's venv Python and
+`rag.py mcp`:
 
 ```bash
 claude mcp add vault-rag -- /ABS/PATH/.venv/bin/python /ABS/PATH/rag.py mcp
@@ -775,8 +778,10 @@ claude mcp add vault-rag -- /ABS/PATH/.venv/bin/python /ABS/PATH/rag.py mcp
 
 The absolute venv path matters: `sqlite-vec` needs the Homebrew Python that can
 load SQLite extensions (the system `python3` cannot — see
-[Python And sqlite-vec](#python-and-sqlite-vec)), and the server reads relay
-credentials from the repo-local `.env`, so it must run from the repo directory.
+[Python And sqlite-vec](#python-and-sqlite-vec)). Credentials and the index are
+read from the repo-local `.env` and `vault-rag.sqlite3`, both resolved next to
+`rag.py`, so the absolute path is all the client needs — the working directory it
+is launched from does not matter.
 
 ### Why hand-rolled, not the SDK
 

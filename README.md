@@ -1,55 +1,87 @@
-# Obsidian Vault RAG
+# vault-rag
 
-Tiny local RAG for the iCloud Obsidian vault.
+**Local, cited, retrieval-augmented search over your Markdown notes.** Point it
+at an Obsidian vault — or any folder of `.md` files — and ask questions in plain
+language. It finds the most relevant passages, answers from *only* those
+passages, and shows you exactly which notes and line ranges it used. Everything
+runs locally against a single SQLite file; the only thing that leaves your
+machine is the text you choose to embed and ask about, sent to an
+OpenAI-compatible endpoint you configure.
+
+```text
+Markdown notes  →  SQLite chunks + embeddings  →  hybrid retrieval  →  cited answer
+```
+
+## Features
+
+- **Hybrid retrieval** — semantic (vector) *and* keyword (BM25) search, merged
+  and reranked, so both "what I meant" and "the exact command I typed" are
+  findable.
+- **Cited answers** — every `[1]`, `[2]` in an answer resolves to a real
+  `path:line-range` source, so nothing dangles.
+- **Obsidian-aware** — fence-aware headings, inline `#tags`, YAML frontmatter
+  `tags:`, and `[[wikilinks]]` (with a neighbor boost at query time).
+- **Streaming chat** — an interactive, history-aware REPL that streams tokens as
+  they arrive and only pulls prior turns into retrieval when they're relevant.
+- **Metadata filters** — narrow by path, folder, tag, or recency (`--since 30d`).
+- **Local & inspectable** — one SQLite database holds the chunks, embeddings,
+  keyword index, link graph, and a query-trace log you can debug against.
+- **MCP server** — expose retrieval as tools so agents (Claude Code and others)
+  can search your vault directly.
+- **Provider-agnostic** — any OpenAI-compatible embeddings/chat endpoint; point
+  embeddings and chat at different providers if you want.
+- **Scheduled indexing** — one command installs a daily job to keep it fresh.
+
+## Quickstart
 
 ```bash
-# Dependencies are managed with uv (https://docs.astral.sh/uv/).
-uv sync                        # create .venv and install sqlite-vec + certifi from uv.lock
-cp .env.example .env           # then fill in your endpoint + API key
-uv run python rag.py index
+uv sync                        # create .venv and install deps from uv.lock
+cp .env.example .env           # set your endpoint + API key (and vault path)
+uv run python rag.py index     # chunk + embed the vault
 uv run python rag.py ask "what are my notes about binary search?"
 ```
 
 `sqlite-vec` is a loadable SQLite extension, so it needs a Python whose `sqlite3`
-can load extensions. If `index` reports that it cannot, point uv at one (see
-[Python And sqlite-vec](#python-and-sqlite-vec)). Plain `pip` also works:
-`pip install -r requirements.txt`.
+can load extensions; if `index` reports that it cannot, see
+[Python And sqlite-vec](#python-and-sqlite-vec). `pip install -r requirements.txt`
+works too.
 
-The short version:
+## Commands
 
-```text
-Markdown notes -> SQLite chunks + embeddings -> vector retrieval -> Gemini Vertex Relay answer
-```
+| Command | What it does | Example |
+|---|---|---|
+| `index` | Scan the vault, chunk, embed, build the indexes | `rag.py index` &nbsp;·&nbsp; `index --force` |
+| `ask` | One-shot, cited answer to a question | `rag.py ask "how do I reload zsh?"` |
+| `chat` | Interactive, history-aware REPL | `rag.py chat` |
+| `search` | Show retrieved chunks only, no LLM call | `rag.py search "load_extension" --search keyword` |
+| `logs` | Inspect recent query traces | `rag.py logs` &nbsp;·&nbsp; `logs --id 42` |
+| `eval` | Score the retrieval regression set | `rag.py eval --compare` |
+| `mcp` | Run the stdio MCP server | launched by an MCP client |
+| `schedule` | Install a daily index job | `rag.py schedule --time 07:30` |
+| `selftest` | Offline regression check | `rag.py selftest` |
 
-This is intentionally boring. There is one Python file, one SQLite database, no
-framework, and no separate vector database.
+The filters `--path`, `--folder`, `--tag`, and `--since` apply to `ask`, `chat`,
+and `search` — see [Metadata Filters](#metadata-filters).
 
-The one non-stdlib dependency is `sqlite-vec`. On this Mac, the default
-`python3` build cannot load SQLite extensions, so the project uses a local venv
-created from Homebrew Python.
+## Under The Hood
+
+This is intentionally small and inspectable: one Python package (`vault_rag/`),
+one SQLite database, no framework, and no separate vector service. The rest of
+this document is the design in depth — architecture, data model, and the
+trade-offs behind each retrieval decision.
 
 ## What This Does
 
-The script has eight commands:
-
-```bash
-python rag.py index               # scan the vault, chunk, embed
-python rag.py ask "question"      # one-shot retrieval-augmented answer
-python rag.py chat                # interactive, history-aware REPL
-python rag.py search "question"   # show retrieved chunks only, no LLM call
-python rag.py logs                # inspect recent query traces
-python rag.py eval                # run the retrieval regression set
-python rag.py mcp                 # stdio MCP server exposing vault search
-python rag.py selftest            # offline regression check
-```
+The two commands that carry the pipeline are `index` and `ask` (the full set is
+in [Commands](#commands) above).
 
 `index` scans the vault for `*.md` files, splits them into chunks, and writes
-those chunks into `vault-rag.sqlite3`. It also calls the relay embedding API and
+those chunks into `vault-rag.sqlite3`. It also calls the embeddings endpoint and
 stores each chunk vector in the same database.
 
 `ask` embeds the user question, retrieves the nearest stored chunk vectors from
-SQLite, sends only those chunks plus the question to the Gemini Vertex Relay,
-and prints the model answer followed by a `## Sources` footer that resolves each
+SQLite, sends only those chunks plus the question to the chat endpoint, and
+prints the model answer followed by a `## Sources` footer that resolves each
 `[n]` citation to its `path:start-end` (and heading).
 
 The model is instructed to answer only from the provided context and cite chunks
@@ -75,7 +107,7 @@ rag.py index
   -> skip unchanged files
   -> split changed files by Markdown headings
   -> split oversized sections into smaller overlapping chunks
-  -> embed missing or stale chunks with text-multilingual-embedding-002
+  -> embed missing or stale chunks with the configured embedding model
   -> store chunk text, metadata, and JSON vectors in chunks
   -> rebuild vec_chunks, a sqlite-vec virtual table
   -> rebuild chunk_fts, a SQLite FTS5 keyword index
@@ -566,8 +598,8 @@ question -> embedding vector
 nearest vectors -> retrieved chunks
 ```
 
-That is now implemented with the relay model
-`text-multilingual-embedding-002`.
+That is implemented by calling the configured embeddings endpoint (`RAG_EMBED_MODEL`,
+default `text-multilingual-embedding-002`).
 
 ## Metadata Filters
 
@@ -968,11 +1000,12 @@ them for pip users.
 
 ## TLS Fallback
 
-Python HTTPS can fail on macOS when the selected Python installation does not
-have a usable CA bundle. To make the primary path reliable, `certifi` is a
-pinned dependency in `requirements.txt`; the script builds its TLS context from
-`certifi.where()`. If certificate verification still fails specifically because
-of that CA bundle issue, it falls back to `curl`, which uses macOS trust.
+Some Python installations lack a usable CA bundle, so HTTPS verification fails
+(this is common with certain macOS Python builds). The primary path avoids that:
+`certifi` is a pinned dependency and the TLS context is built from
+`certifi.where()`, which works across platforms. If verification still fails
+specifically because of a CA-bundle issue, the code falls back to `curl`, which
+uses the operating system's trust store.
 
 The curl fallback passes the bearer token through a mode-600 temp file
 (`-H @file`) rather than the command line, so the secret never appears in `ps`
@@ -1062,10 +1095,10 @@ That tests:
 1. Markdown scan.
 2. SQLite writes.
 3. Embedding API calls.
-4. Relay auth.
+4. Endpoint auth.
 5. sqlite-vec index rebuild.
 6. Vector retrieval.
-7. Gemini answer generation.
+7. Chat answer generation.
 
 ## Limitations
 

@@ -871,65 +871,65 @@ closes stdin.
 
 ## Config And Secrets
 
-Credentials live in the repo-local `.env` file:
+Everything configurable is read from the environment, with a repo-local `.env`
+as the fallback source. Copy the committed template and fill it in:
 
 ```bash
-PROXY_URL="https://..."
-API_KEY="..."
-RAG_BASE_URL="https://..."
-LITELLM_MASTER_KEY="..."
+cp .env.example .env
 ```
 
-`.env` is ignored by git and should stay local.
+`.env` is git-ignored; `.env.example` is the committed, secret-free template.
+Lookup order is: **exported environment variables first, then `.env`** — an
+exported value always wins. `.env` is loaded relative to `rag.py`, so it is found
+regardless of the working directory (which is why scheduled jobs and MCP clients
+work from any cwd).
 
-Runtime lookup order:
+### Endpoints
 
-1. Exported environment variables.
-2. Values from `./.env`.
+The tool talks to any OpenAI-compatible API. The simplest setup uses one endpoint
+and key for both embeddings and chat:
 
-Accepted names:
+```bash
+RAG_BASE_URL="https://your-endpoint/v1"
+RAG_API_KEY="..."
+```
+
+Embeddings and chat can also point at **different** providers — for example a
+local embedding server plus a hosted chat model. A service-specific variable wins
+over the shared one:
+
+```bash
+RAG_EMBED_BASE_URL / RAG_EMBED_API_KEY   # embeddings only
+RAG_CHAT_BASE_URL  / RAG_CHAT_API_KEY    # chat only
+```
+
+For the shared URL and key, the first non-empty of each list is used, so common
+provider variable names work out of the box:
 
 ```text
-RAG_BASE_URL / OPENAI_BASE_URL / PROXY_URL
-LITELLM_MASTER_KEY / OPENAI_API_KEY / API_KEY
+URL: RAG_BASE_URL, OPENAI_BASE_URL, PROXY_URL
+KEY: RAG_API_KEY, LITELLM_MASTER_KEY, OPENAI_API_KEY, API_KEY
 ```
 
-Default model:
+### Vault, database, and models
 
 ```bash
-RAG_CHAT_MODEL=gemini-flash-3.5-high python rag.py ask "question"
+RAG_VAULT="/path/to/your/vault"      # folder of Markdown notes to index
+RAG_DB="/path/to/vault-rag.sqlite3"  # defaults to next to rag.py
+RAG_CHAT_MODEL="gemini-flash-3.5-high"
+RAG_EMBED_MODEL="text-multilingual-embedding-002"
+RAG_EMBED_DIMS="768"                 # must match the embedding model's output
+RAG_EMBED_BATCH="16"
+RAG_EXCLUDE="Template,Archive"       # extra folders to skip (dot-dirs always skipped)
 ```
 
-Default embedding model:
+### Retrieval and output tuning
 
-```bash
-RAG_EMBED_MODEL=text-multilingual-embedding-002 python rag.py index
-```
-
-Useful embedding batch knob:
-
-```bash
-RAG_EMBED_BATCH=8 python rag.py index
-```
-
-Exclude extra folders from indexing (dot-directories are always skipped):
-
-```bash
-RAG_EXCLUDE=Template,Archive python rag.py index
-```
-
-Stream answers token by token (default on); set to `0` to buffer and render with
-`glow`:
-
-```bash
-RAG_STREAM=0 python rag.py ask "question"
-```
-
-Retrieval-tuning knobs (see Reranking) also read from the environment:
-`RAG_RERANK_FS_WEIGHT`, `RAG_RERANK_RECENCY_WEIGHT`, `RAG_LINK_SEED`,
-`RAG_LINK_BOOST`, `RAG_CANDIDATES`.
-
-The RAG repo does not read credentials from `~/Dev/gemini-vertex-relay`.
+All optional, with the defaults documented under [Reranking](#reranking):
+`RAG_CHUNK_CHARS`, `RAG_CHUNK_OVERLAP`, `RAG_CANDIDATES`, `RAG_RERANK_FS_WEIGHT`,
+`RAG_RERANK_RECENCY_WEIGHT`, `RAG_LINK_SEED`, `RAG_LINK_BOOST`. `RAG_STREAM=0`
+turns off token streaming in `ask`/`chat` and buffers the answer (rendered with
+`glow` when available).
 
 ## Python And sqlite-vec
 

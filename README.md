@@ -26,7 +26,7 @@ created from Homebrew Python.
 
 ## What This Does
 
-The script has seven commands:
+The script has eight commands:
 
 ```bash
 python rag.py index               # scan the vault, chunk, embed
@@ -35,6 +35,7 @@ python rag.py chat                # interactive, history-aware REPL
 python rag.py search "question"   # show retrieved chunks only, no LLM call
 python rag.py logs                # inspect recent query traces
 python rag.py eval                # run the retrieval regression set
+python rag.py mcp                 # stdio MCP server exposing vault search
 python rag.py selftest            # offline regression check
 ```
 
@@ -748,6 +749,88 @@ The local version starts with the part that catches the most expensive mistake:
 changing retrieval and not noticing that known questions no longer find known
 notes.
 
+## MCP Server
+
+An agent such as Claude Code can already run `python rag.py search`, but only by
+spawning a subprocess and scraping its stdout. That is brittle and keeps
+retrieval outside the agent's own tool loop. The problem the MCP server solves is
+making vault retrieval a *native* capability: the agent calls a tool, gets
+structured evidence back, and decides what to read next — no subprocess, no
+text-scraping.
+
+Start it:
+
+```bash
+python rag.py mcp
+```
+
+It speaks JSON-RPC 2.0 over stdio (one newline-delimited message per line): the
+client launches the process, sends `initialize`, `tools/list`, `tools/call`, and
+the server replies on stdout. Register it with Claude Code by pointing at the
+repo's venv Python and `rag.py mcp`:
+
+```bash
+claude mcp add vault-rag -- /ABS/PATH/.venv/bin/python /ABS/PATH/rag.py mcp
+```
+
+The absolute venv path matters: `sqlite-vec` needs the Homebrew Python that can
+load SQLite extensions (the system `python3` cannot — see
+[Python And sqlite-vec](#python-and-sqlite-vec)), and the server reads relay
+credentials from the repo-local `.env`, so it must run from the repo directory.
+
+### Why hand-rolled, not the SDK
+
+The official `mcp` SDK would pull pydantic, anyio, and their transitive
+dependencies into a project whose entire premise is one file and one non-stdlib
+dependency (`sqlite-vec`, plus `certifi` for TLS). The protocol surface actually
+needed here — `initialize`, `tools/list`, `tools/call`, `ping` — is small and
+has been stable across recent spec versions, so it is a few dozen lines of
+stdlib JSON handling. Paying a dependency tree to avoid that code is the wrong
+trade for this repo.
+
+### The two tools
+
+- **`search`** — the agent needs the *evidence*, not a subprocess. Returns the
+  top chunks for a query, each with its citation (`path:start-end`), heading,
+  retrieval source (`vector` / `keyword` / `vector+keyword+link`), rerank score,
+  and the full chunk text. It takes the same knobs as the CLI (`limit`,
+  `candidates`, `mode`, `path`, `folder`, `tag`, `since`).
+- **`get_note`** — a chunk is a bounded slice (split around 3200 characters per
+  heading section), so a hit near a boundary can cut off mid-explanation. This
+  tool reads the full note, or a specific line range, so the agent can expand
+  context around a citation `search` already returned.
+
+### Why `get_note` only reads indexed notes
+
+An exposed file-reading tool is a path-traversal and secret-exfiltration risk: an
+agent (or a prompt-injected one) could ask for `../../.env` or `/etc/passwd`. The
+tool's one access-control rule is that the requested path must already be a row
+in the `files` index. That single check does two jobs: it blocks traversal (a
+path outside the vault is simply "not an indexed note", with no filesystem probe
+on attacker-controlled input) and guarantees the note exists. A note larger than
+20k characters is truncated with a hint to pass a line range, so a single call to
+a huge note cannot flood the agent's context.
+
+### Why it still needs the relay
+
+Retrieval is not purely local. Document embeddings are computed once at `index`
+time and cached, but hybrid and vector search must embed the *query* — a new
+string on every call — against the relay's `/embeddings` endpoint. So the server
+depends on `.env` relay config exactly like the CLI. The exception is
+`mode: "keyword"`, which is pure local FTS and needs no relay, at lower retrieval
+quality.
+
+### Why status goes to stderr and tool errors do not crash the server
+
+On stdio, stdout *is* the message channel — a single stray byte there corrupts
+the JSON-RPC stream and breaks the client. So the server writes only protocol
+messages to stdout and every status line to stderr. Separately, a tool that
+raises — a failed embed call, a stale vector index, a rejected path — must not
+take down a long-lived server. Those are returned as `isError` tool results the
+agent can read and react to, while protocol-level mistakes (unknown method,
+unknown tool) get JSON-RPC errors. The read loop keeps running until the client
+closes stdin.
+
 ## Config And Secrets
 
 Credentials live in the repo-local `.env` file:
@@ -930,8 +1013,8 @@ Current deliberate limits:
 These are not hard problems. They are just not needed until the current version
 misses real questions.
 
-The next useful upgrade is probably a small MCP server exposing `search`, so
-other agents can query the vault directly.
+The next useful upgrade is probably a file watcher so edits reindex
+automatically, instead of re-running `index` by hand.
 
 ## Debugging Bad Answers
 

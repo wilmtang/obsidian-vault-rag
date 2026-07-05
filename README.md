@@ -1,4 +1,4 @@
-# vault-rag
+# Obsidian-vault-rag
 
 **Local, cited, retrieval-augmented search over your Markdown notes.** Point it
 at an Obsidian vault — or any folder of `.md` files — and ask questions in plain
@@ -985,13 +985,20 @@ uv run python rag.py index
 ```
 
 `uv sync` creates `.venv` and installs `sqlite-vec` and `certifi` from the pinned
-`uv.lock`. If the interpreter uv selects cannot load extensions, point uv at one
-that can (for example a Homebrew or pyenv Python) and re-sync:
+`uv.lock`. uv's own managed CPython builds (python-build-standalone) **do** ship
+with loadable SQLite extensions enabled — verified with `sqlite-vec` — so a plain
+`uv sync` on a fresh machine works with no extra setup. Optionally pin the version
+for reproducibility:
 
 ```bash
-uv venv --python /path/to/extension-capable/python
+uv python pin 3.13      # writes .python-version
 uv sync
 ```
+
+The extension caveat only bites certain *system* Python builds. If you already
+have a `.venv` from another interpreter and hit "cannot load extensions", either
+re-create it from uv's Python (`rm -rf .venv && uv sync`) or point uv at a capable
+one (`uv venv --python /path/to/extension-capable/python && uv sync`).
 
 Prefer `pip`? `python -m venv .venv && pip install -r requirements.txt` works the
 same way, as long as that Python can load extensions. `pyproject.toml` +

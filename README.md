@@ -1039,6 +1039,29 @@ All optional, with the defaults documented under [Reranking](#reranking):
 turns off token streaming in `ask`/`chat` and buffers the answer (rendered with
 `glow` when available).
 
+### OCR (optional)
+
+Off by default. When enabled, `index` extracts text from images embedded in notes
+(`![alt](path)` and Obsidian `![[image]]`, formats `png/jpg/jpeg/webp`) and stores
+it as ordinary searchable chunks attached to the note; a hit cites the image as
+`note.md:120 (image: image-66.png)`. OCR runs locally, is incremental (an image is
+re-OCR'd only when its bytes change, tracked in an `images` table), and a note is
+re-chunked when one of its images changes even if the note text did not.
+
+```bash
+RAG_OCR=1                 # opt in (off unless truthy)
+RAG_OCR_ENGINE=auto       # auto | apple | tesseract
+RAG_OCR_LANG=eng          # tesseract language(s), e.g. eng+deu (Apple ignores it)
+```
+
+`auto` prefers **Apple Vision** (best free local quality; `pip install ocrmac`,
+macOS only) and falls back to the **`tesseract`** binary (`brew install tesseract`
+/ your package manager). Both are local, so no image leaves the machine — the
+dependency cost is the reason OCR is opt-in rather than built in. The first run
+after enabling OCR is a one-time backfill that embeds every image's text. Non-text
+images (diagrams/photos with no readable text) yield nothing and are skipped;
+PDFs and image *description* are out of scope (see `OCR_PLAN.md`).
+
 ## Python And sqlite-vec
 
 `sqlite-vec` is a loadable SQLite extension, so the Python running this tool must
@@ -1183,10 +1206,15 @@ That tests:
 
 Current deliberate limits:
 
-1. No OCR for PNGs.
+1. OCR is opt-in and off by default. Set `RAG_OCR=1` to make text inside
+   embedded images (`png/jpg/jpeg/webp`) searchable; it uses a local engine
+   (Apple Vision, else the `tesseract` binary — see `RAG_OCR_ENGINE`) so no image
+   leaves the machine, and only images embedded in notes are processed. PDFs and
+   describing non-text images (diagrams/photos) are still out of scope — see
+   `OCR_PLAN.md`.
 2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
-   `tags:`, and outbound `[[wikilinks]]` are parsed; backlinks (the reverse
-   direction) and embeds are not.
+   `tags:`, outbound `[[wikilinks]]`, and image embeds (for OCR) are parsed;
+   backlinks (the reverse direction) are not.
 3. No watcher.
 4. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 

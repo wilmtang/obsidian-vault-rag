@@ -3,9 +3,11 @@
 
 # OCR Implementation Plan — vault-rag
 
-Status: **proposal / not yet built.** OCR is currently a deliberate non-goal
-(see README → Limitations). This document is the design for adding it, the
-trade-offs, and the decisions that need an answer before implementation.
+Status: **Phase 1 (MVP) shipped; Phases 2–3 not yet built.** OCR is now available
+behind `RAG_OCR=1` (off by default). This document is the design, the trade-offs,
+and the decisions — the resolved open questions (O1/O3/O5/O6/O7/O8) below record
+what Phase 1 chose. Phases 2 (second engine, non-text describe, loose images) and
+3 (PDFs) remain proposals.
 
 Effort key: **S** < half a day · **M** ≈ 1–2 days · **L** > 2 days.
 
@@ -138,10 +140,15 @@ Vision) when a cloud vision-LLM is ruled out by O1.
 
 ## Phasing
 
-- **Phase 1 — MVP (M):** `RAG_OCR=1`, single engine (likely Tesseract *or* Apple
-  Vision per O1), embedded PNG/JPG only, `images` hash cache, OCR text as chunks
-  (model per O5), image-aware citations. Selftest for `extract_image_refs` and
-  the OCR-chunk plumbing with a stubbed engine (no real OCR in selftest).
+- **Phase 1 — MVP (M): _done._** `RAG_OCR=1`, pluggable engine
+  (`RAG_OCR_ENGINE=auto|apple|tesseract`; auto = Apple Vision then the tesseract
+  binary, per O1), embedded PNG/JPG/JPEG/WEBP only, per-note `images` hash cache
+  (byte-hash → OCR only new/changed images; a dirty image re-chunks its note),
+  OCR text as chunks attached to the note (model A, per O5), and image-aware
+  citations `note.md:line (image: file.png)`. Non-text images are recorded but
+  produce no chunk (O3). Selftest covers `extract_image_refs`, engine selection,
+  and the incremental OCR-chunk plumbing with a stubbed engine (no real OCR, no
+  relay). Lives in `vault_rag/ocr.py` plus `text.py`/`index.py`/`db.py` hooks.
 - **Phase 2 — quality & breadth (M):** second engine, non-text handling (O3),
   loose images (O6).
 - **Phase 3 — PDFs (M/L):** text-PDF extraction (pypdf/pdfplumber) + scanned-PDF

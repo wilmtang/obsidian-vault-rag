@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import urllib.parse
 from pathlib import Path
 
 from vault_rag.config import MAX_CHARS, OVERLAP, STOP_WORDS
@@ -210,6 +211,62 @@ def extract_wikilinks(text: str) -> list[str]:
         if target and "," not in target and re.search(r"[A-Za-z]", target):
             targets.append(target)
     return sorted(set(targets))
+
+
+# Raster formats OCR can read; a ref with any other extension (e.g. .pdf, .svg,
+# .gif) is not treated as an embeddable image for OCR (see OCR_PLAN scope).
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+# One embedded-image reference: the target inside ``![alt](target)`` (Markdown) or
+# ``![[target]]`` (Obsidian). Links (``[text](url)``, no leading ``!``) are ignored.
+_MD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+_WIKI_IMAGE = re.compile(r"!\[\[([^\]|#\n]+)")
+
+
+def _clean_image_ref(raw: str) -> str | None:
+    """Normalize one raw embed target to a vault-relative raster-image ref, or None
+    for a remote URL or an unsupported format. Strips a Markdown title, angle
+    brackets, URL-encoding, and a leading ``./``."""
+    ref = raw.strip()
+    if ref.startswith("<"):
+        ref = ref[1:].split(">", 1)[0]
+    else:
+        # Markdown allows a title: ``![alt](path "title")`` — keep only the path.
+        ref = re.split(r"\s", ref, 1)[0]
+    ref = urllib.parse.unquote(ref).strip()
+    if not ref or "://" in ref:  # skip http(s):// and other remote schemes
+        return None
+    if not ref.lower().endswith(IMAGE_EXTS):
+        return None
+    return ref[2:] if ref.startswith("./") else ref
+
+
+def extract_image_refs(text: str) -> list[tuple[str, int]]:
+    """Extract embedded raster-image references with their 1-based line numbers, in
+    document order. Handles Markdown ``![alt](path)`` and Obsidian ``![[image]]``
+    embeds; skips fenced code blocks (so a path in a code sample is not indexed),
+    remote URLs, and non-raster formats. Mirrors ``extract_wikilinks`` but keeps
+    line numbers so an OCR chunk can cite the embed's location in the note."""
+    refs: list[tuple[str, int]] = []
+    in_fence = False
+    fence_marker = ""
+    for line_no, line in enumerate(text.splitlines(), 1):
+        token = fence_token(line)
+        if in_fence:
+            if token == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            continue
+        if token:
+            in_fence = True
+            fence_marker = token
+            continue
+        for pattern in (_MD_IMAGE, _WIKI_IMAGE):
+            for raw in pattern.findall(line):
+                ref = _clean_image_ref(raw)
+                if ref:
+                    refs.append((ref, line_no))
+    return refs
 
 
 def encode_tags(tags: list[str]) -> str:

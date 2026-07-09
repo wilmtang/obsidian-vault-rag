@@ -14,6 +14,7 @@ from vault_rag.config import SHARED_KEY_VARS, SHARED_URL_VARS, resolve_endpoint
 from vault_rag.text import (
     chunk_id,
     chunk_metadata,
+    extract_image_refs,
     extract_tags,
     extract_wikilinks,
     frontmatter_tags,
@@ -337,6 +338,30 @@ def selftest():
         # Comma-bearing array literals are dropped; fenced code is stripped first.
         assert extract_wikilinks("[[Graphs]] and [[1, 2]] and [[r0, c0]]") == ["Graphs"]
         assert extract_wikilinks("```\n[[1,3]]\n```\n[[Trees]]") == ["Trees"]
+        # OCR-1: embedded-image extraction — Markdown ![alt](path) and Obsidian
+        # ![[image]] embeds, with line numbers, raster-only, fence-aware, skipping
+        # remote URLs and non-raster formats. A leading ./ and %20 are normalized.
+        img_doc = (
+            "# Notes\n"  # 1
+            "![437](./Attachments/image-66.png)\n"  # 2
+            "prose\n"  # 3
+            "![[diagram.jpg|200]]\n"  # 4
+            "![remote](https://example.com/x.png)\n"  # 5
+            "![doc](report.pdf)\n"  # 6
+            "```\n"  # 7
+            "![fenced](in-code.png)\n"  # 8
+            "```\n"  # 9
+            "![w](<Attachments/a%20b.png>)\n"  # 10
+            "![[photo.WEBP]]\n"  # 11
+        )
+        assert extract_image_refs(img_doc) == [
+            ("Attachments/image-66.png", 2),
+            ("diagram.jpg", 4),
+            ("Attachments/a b.png", 10),
+            ("photo.WEBP", 11),
+        ]
+        # A note with no embeds yields nothing; a bare link (no leading !) is not one.
+        assert extract_image_refs("[not an embed](image.png)\nplain text") == []
         con.execute(
             """
             INSERT INTO chunks

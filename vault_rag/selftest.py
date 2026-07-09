@@ -50,7 +50,14 @@ from vault_rag.retrieval import (
     rerank_matches,
     resolve_links,
 )
-from vault_rag.index import rebuild_fts
+from vault_rag.index import (
+    build_image_index,
+    note_images_dirty,
+    rebuild_fts,
+    resolve_image_ref,
+    resolve_note_images,
+    sync_note_images,
+)
 from vault_rag.logs import (
     format_query_detail,
     format_search_results,
@@ -413,6 +420,93 @@ def selftest():
             assert fn(Path("Attachments/x.png")) == "text of x.png"
         finally:
             del ENGINES["stub"]
+        # OCR-3: incremental image OCR plumbing, end to end but offline (stub
+        # engine, no relay). A mini-vault with a note embedding two images.
+        ivault = root / "ivault"
+        (ivault / "Attachments").mkdir(parents=True)
+        img_a = ivault / "Attachments" / "a.png"
+        img_b = ivault / "Attachments" / "b.png"
+        img_a.write_bytes(b"AAAA-v1")
+        img_b.write_bytes(b"BBBB-v1")
+        inote = ivault / "Trip.md"
+        inote.write_text(
+            "# Trip\n![diagram](Attachments/a.png)\ntext\n![[b.png]]\n", encoding="utf-8"
+        )
+        # Resolution: a path ref relative to the note/vault, and a bare Obsidian name.
+        iindex = build_image_index(ivault, set())
+        assert iindex["a.png"] == "Attachments/a.png"
+        assert resolve_image_ref("Attachments/a.png", "Trip.md", ivault, iindex) == "Attachments/a.png"
+        assert resolve_image_ref("b.png", "Trip.md", ivault, iindex) == "Attachments/b.png"
+        assert resolve_image_ref("../../etc/passwd.png", "Trip.md", ivault, iindex) is None
+        assert resolve_image_ref("nope.png", "Trip.md", ivault, iindex) is None
+        itext = inote.read_text(encoding="utf-8")
+        current = resolve_note_images(ivault, "Trip.md", itext, iindex)
+        assert list(current) == ["Attachments/a.png", "Attachments/b.png"]
+        assert current["Attachments/a.png"][0] == 2  # embed line of a.png
+        assert current["Attachments/b.png"][0] == 4  # embed line of b.png
+        # A counting stub proves OCR runs once per new/changed image, not per run.
+        ocr_calls = []
+
+        def counting_ocr(path):
+            ocr_calls.append(path.name)
+            return f"OCR<{path.name}>"
+
+        icon = connect(root / "ocr.sqlite3")
+        imeta = chunk_metadata("Trip.md", itext, 0)
+
+        def sync(images, ocr, cache):
+            # index() clears the note's chunks before rebuilding; mirror that here.
+            icon.execute("DELETE FROM chunks WHERE path = ?", ("Trip.md",))
+            sync_note_images(icon, ivault, "Trip.md", images, ocr, cache, imeta, [], {}, set())
+
+        # First index of the note's images: both are new, so both are OCR'd.
+        assert note_images_dirty(icon, "Trip.md", current)
+        sync(current, counting_ocr, {})
+        assert sorted(ocr_calls) == ["a.png", "b.png"]
+        img_rows = icon.execute(
+            "SELECT heading, text, image_path, start_line, end_line FROM chunks "
+            "WHERE path = ? AND image_path IS NOT NULL ORDER BY image_path",
+            ("Trip.md",),
+        ).fetchall()
+        assert img_rows == [
+            ("a.png", "OCR<a.png>", "Attachments/a.png", 2, 2),
+            ("b.png", "OCR<b.png>", "Attachments/b.png", 4, 4),
+        ]
+        # Recorded now, so an unchanged image set is not dirty (no reprocessing).
+        current_again = resolve_note_images(ivault, "Trip.md", itext, iindex)
+        assert not note_images_dirty(icon, "Trip.md", current_again)
+        # Change only a.png's bytes: the set is dirty, and re-sync OCRs a.png only —
+        # b.png reuses its cached text (incremental OCR, the core guarantee).
+        img_a.write_bytes(b"AAAA-v2-different")
+        current_v2 = resolve_note_images(ivault, "Trip.md", itext, iindex)
+        assert note_images_dirty(icon, "Trip.md", current_v2)
+        ocr_calls.clear()
+        sync(current_v2, counting_ocr, {})
+        assert ocr_calls == ["a.png"]
+        # A non-text image (empty OCR) is recorded so it is not re-OCR'd, but yields
+        # no chunk (O3: do nothing for non-text images).
+        (ivault / "Attachments" / "c.png").write_bytes(b"CCCC")
+        inote.write_text(
+            "# Trip\n![[b.png]]\n![blank](Attachments/c.png)\n", encoding="utf-8"
+        )
+        itext2 = inote.read_text(encoding="utf-8")
+        current_v3 = resolve_note_images(ivault, "Trip.md", itext2, iindex)
+        blank_ocr = lambda path: "" if path.name == "c.png" else f"OCR<{path.name}>"
+        sync(current_v3, blank_ocr, {})
+        # c.png is recorded in images but has no chunk; a.png (dropped from the note)
+        # is gone from images entirely.
+        recorded_paths = {
+            r[0] for r in icon.execute("SELECT path FROM images WHERE note_path = ?", ("Trip.md",))
+        }
+        assert recorded_paths == {"Attachments/b.png", "Attachments/c.png"}
+        assert not icon.execute(
+            "SELECT 1 FROM chunks WHERE path = ? AND image_path = ?",
+            ("Trip.md", "Attachments/c.png"),
+        ).fetchone()
+        assert icon.execute(
+            "SELECT 1 FROM chunks WHERE path = ? AND image_path = ?",
+            ("Trip.md", "Attachments/b.png"),
+        ).fetchone()
         con.execute(
             """
             INSERT INTO chunks

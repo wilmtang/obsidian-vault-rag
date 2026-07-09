@@ -16,6 +16,11 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def sha256_bytes(data: bytes) -> str:
+    """Content hash of raw bytes, for tracking image files independently of notes."""
+    return hashlib.sha256(data).hexdigest()
+
+
 def chunk_id(path: str, heading: str, text: str) -> str:
     """Content-addressed chunk id. Because it hashes only path + heading + text, a
     chunk keeps its id when unrelated parts of the note change, so query_matches

@@ -33,7 +33,8 @@ def connect(db: Path) -> sqlite3.Connection:
           tags TEXT,
           modified_at INTEGER,
           embedding TEXT,
-          embedding_model TEXT
+          embedding_model TEXT,
+          image_path TEXT
         )
         """
     )
@@ -45,6 +46,9 @@ def connect(db: Path) -> sqlite3.Connection:
         "modified_at": "ALTER TABLE chunks ADD COLUMN modified_at INTEGER",
         "embedding": "ALTER TABLE chunks ADD COLUMN embedding TEXT",
         "embedding_model": "ALTER TABLE chunks ADD COLUMN embedding_model TEXT",
+        # image_path marks a chunk whose text came from OCR of an embedded image
+        # (NULL for ordinary Markdown chunks); it drives the image-aware citation.
+        "image_path": "ALTER TABLE chunks ADD COLUMN image_path TEXT",
     }.items():
         if name not in cols:
             con.execute(ddl)
@@ -102,6 +106,22 @@ def connect(db: Path) -> sqlite3.Connection:
         """
     )
     con.execute("CREATE INDEX IF NOT EXISTS links_src ON links(src_path)")
+    # OCR incremental cache: one row per (note, embedded image). `hash` is the
+    # image's byte sha256 so OCR only reruns when the image actually changes;
+    # `ocr_text` caches the extracted text so re-chunking a note reuses it. Keyed
+    # per note (not per image) so an image embedded in several notes is tracked
+    # independently and its OCR chunks attach to each note (data-model A).
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS images (
+          note_path TEXT NOT NULL,
+          path TEXT NOT NULL,
+          hash TEXT NOT NULL,
+          ocr_text TEXT,
+          PRIMARY KEY (note_path, path)
+        )
+        """
+    )
     query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
     if "candidate_n" not in query_cols:
         con.execute("ALTER TABLE queries ADD COLUMN candidate_n INTEGER")

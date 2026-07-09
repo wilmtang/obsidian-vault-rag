@@ -10,11 +10,13 @@ from pathlib import Path
 from vault_rag.config import EMBED_BATCH, EMBED_DIMS, EMBED_MODEL
 from vault_rag.text import (
     IMAGE_EXTS,
+    PDF_EXTS,
     chunk_id,
     chunk_metadata,
     encode_tags,
     excluded_dirs,
     extract_image_refs,
+    extract_pdf_refs,
     extract_tags,
     extract_wikilinks,
     frontmatter_tags,
@@ -27,16 +29,18 @@ from vault_rag.text import (
 )
 from vault_rag.db import connect, ensure_vec
 from vault_rag.ocr import make_ocr_fn, ocr_enabled
+from vault_rag.pdf import make_pdf_fn, pdf_enabled
 from vault_rag.relay import embed_texts, embedding_input
 
 
-def build_image_index(vault: Path, exclude: set[str]) -> dict[str, str]:
-    """Map a lowercased image filename to its vault-relative path, so an Obsidian
-    ``![[name]]`` embed (which names a file, not a path) can be resolved. First
-    match wins on duplicate names — Obsidian is itself ambiguous there."""
+def build_attachment_index(vault: Path, exclude: set[str], exts: tuple[str, ...]) -> dict[str, str]:
+    """Map a lowercased attachment filename to its vault-relative path, so an
+    Obsidian ``![[name]]``/``[[name]]`` ref (which names a file, not a path) can be
+    resolved. First match wins on duplicate names — Obsidian is itself ambiguous
+    there."""
     index: dict[str, str] = {}
     for path in vault.rglob("*"):
-        if path.suffix.lower() not in IMAGE_EXTS or not path.is_file():
+        if path.suffix.lower() not in exts or not path.is_file():
             continue
         rel = path.relative_to(vault)
         if is_hidden_or_excluded(rel, exclude):
@@ -57,8 +61,8 @@ def _safe_rel(vault: Path, rel_posix: str) -> str | None:
     return full.relative_to(base).as_posix() if full.is_file() else None
 
 
-def resolve_image_ref(ref: str, note_rel: str, vault: Path, image_index: dict[str, str]):
-    """Resolve one embed ref to a vault-relative image path, or None. A ref with a
+def resolve_attachment_ref(ref: str, note_rel: str, vault: Path, name_index: dict[str, str]):
+    """Resolve one image/PDF ref to a vault-relative path, or None. A ref with a
     path is tried relative to the note's folder then the vault root; a bare filename
     falls back to the vault-wide name index (Obsidian ``![[name]]`` style)."""
     note_dir = Path(note_rel).parent
@@ -66,26 +70,51 @@ def resolve_image_ref(ref: str, note_rel: str, vault: Path, image_index: dict[st
         resolved = _safe_rel(vault, candidate)
         if resolved:
             return resolved
-    return image_index.get(Path(ref).name.lower())
+    return name_index.get(Path(ref).name.lower())
+
+
+def _resolve_note_refs(
+    vault: Path, note_rel: str, refs: list[tuple[str, int]], name_index: dict[str, str]
+) -> dict[str, tuple[int, str]]:
+    """Resolve extracted refs to ``{rel_path: (ref_line, byte_hash)}`` for files
+    that exist, in document order, first reference line per file. The byte hash is
+    what makes reprocessing incremental — it changes only when the bytes change."""
+    resolved: dict[str, tuple[int, str]] = {}
+    for ref, line_no in refs:
+        rel = resolve_attachment_ref(ref, note_rel, vault, name_index)
+        if not rel or rel in resolved:
+            continue
+        try:
+            data = (vault / rel).read_bytes()
+        except OSError:
+            continue
+        resolved[rel] = (line_no, sha256_bytes(data))
+    return resolved
 
 
 def resolve_note_images(
-    vault: Path, note_rel: str, text: str, image_index: dict[str, str]
+    vault: Path, note_rel: str, text: str, name_index: dict[str, str]
 ) -> dict[str, tuple[int, str]]:
-    """Return ``{image_rel: (embed_line, byte_hash)}`` for each existing embedded
-    image in a note, in document order, first embed line per image. The byte hash
-    is what makes OCR incremental — it changes only when the image bytes change."""
-    resolved: dict[str, tuple[int, str]] = {}
-    for ref, line_no in extract_image_refs(text):
-        image_rel = resolve_image_ref(ref, note_rel, vault, image_index)
-        if not image_rel or image_rel in resolved:
-            continue
-        try:
-            data = (vault / image_rel).read_bytes()
-        except OSError:
-            continue
-        resolved[image_rel] = (line_no, sha256_bytes(data))
-    return resolved
+    """``{image_rel: (embed_line, byte_hash)}`` for a note's embedded images."""
+    return _resolve_note_refs(vault, note_rel, extract_image_refs(text), name_index)
+
+
+def resolve_note_pdfs(
+    vault: Path, note_rel: str, text: str, name_index: dict[str, str]
+) -> dict[str, tuple[int, str]]:
+    """``{pdf_rel: (ref_line, byte_hash)}`` for a note's referenced PDFs."""
+    return _resolve_note_refs(vault, note_rel, extract_pdf_refs(text), name_index)
+
+
+def _note_attachments_dirty(
+    con: sqlite3.Connection, table: str, note_rel: str, current: dict[str, tuple[int, str]]
+) -> bool:
+    recorded = dict(
+        con.execute(f"SELECT path, hash FROM {table} WHERE note_path = ?", (note_rel,))
+    )
+    if set(recorded) != set(current):
+        return True
+    return any(recorded[path] != h for path, (_line, h) in current.items())
 
 
 def note_images_dirty(
@@ -94,10 +123,14 @@ def note_images_dirty(
     """True if a note's embedded-image set or any image's bytes differ from what was
     recorded last run — the signal that forces a re-chunk even when the note text
     (and so its file hash) is unchanged."""
-    recorded = dict(con.execute("SELECT path, hash FROM images WHERE note_path = ?", (note_rel,)))
-    if set(recorded) != set(current):
-        return True
-    return any(recorded[path] != h for path, (_line, h) in current.items())
+    return _note_attachments_dirty(con, "images", note_rel, current)
+
+
+def note_pdfs_dirty(
+    con: sqlite3.Connection, note_rel: str, current: dict[str, tuple[int, str]]
+) -> bool:
+    """The PDF twin of note_images_dirty, against the ``pdfs`` table."""
+    return _note_attachments_dirty(con, "pdfs", note_rel, current)
 
 
 def image_chunks(note_rel: str, image_rel: str, embed_line: int, ocr_text: str):
@@ -190,7 +223,72 @@ def sync_note_images(
             insert_chunk(con, chunk, meta, tags, prior_embeddings.get(chunk["id"]))
 
 
-def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int, int, int]:
+def pdf_chunks(note_rel: str, pdf_rel: str, ref_line: int, page_no: int, page_text: str):
+    """Yield chunks for one PDF page's text, attached to the note (data-model A):
+    heading is ``file.pdf p.N`` and the citation line is the reference's line in
+    the note. ``image_path`` carries the page as an Obsidian-style ``#page=N``
+    anchor so the exact page flows through retrieval, logs, and MCP with no new
+    schema columns."""
+    heading = f"{Path(pdf_rel).name} p.{page_no}"
+    for piece, _s, _e in split_long(page_text, ref_line):
+        yield {
+            "id": chunk_id(note_rel, heading, piece),
+            "path": note_rel,
+            "heading": heading,
+            "start_line": ref_line,
+            "end_line": ref_line,
+            "text": piece,
+            "image_path": f"{pdf_rel}#page={page_no}",
+        }
+
+
+def sync_note_pdfs(
+    con: sqlite3.Connection,
+    vault: Path,
+    note_rel: str,
+    current: dict[str, tuple[int, str]],
+    pdf_fn,
+    pdf_cache: dict[str, list],
+    meta: dict,
+    fm_tags: list[str],
+    prior_embeddings: dict[str, str],
+    inserted_ids: set[str],
+) -> None:
+    """(Re)build a note's PDF records and page chunks — the PDF twin of
+    sync_note_images. Extraction runs only for PDFs whose bytes are new/changed:
+    unchanged PDFs reuse this note's cached per-page text and a PDF referenced by
+    several notes is processed once per run. A PDF with no useful text is recorded
+    but produces no chunk. Assumes the note's chunks were just cleared."""
+    tags = encode_tags(sorted(set(fm_tags)))
+    prior = {
+        path: (h, pages)
+        for path, h, pages in con.execute(
+            "SELECT path, hash, pages FROM pdfs WHERE note_path = ?", (note_rel,)
+        )
+    }
+    con.execute("DELETE FROM pdfs WHERE note_path = ?", (note_rel,))
+    for pdf_rel, (ref_line, pdf_hash) in current.items():
+        cached = prior.get(pdf_rel)
+        if cached and cached[0] == pdf_hash and cached[1] is not None:
+            pages = json.loads(cached[1])  # unchanged PDF: reuse stored page text
+        elif pdf_hash in pdf_cache:
+            pages = pdf_cache[pdf_hash]  # same bytes already processed this run
+        else:
+            pages = pdf_fn(vault / pdf_rel)
+        pdf_cache[pdf_hash] = pages
+        con.execute(
+            "INSERT INTO pdfs (note_path, path, hash, pages) VALUES (?, ?, ?, ?)",
+            (note_rel, pdf_rel, pdf_hash, json.dumps(pages, separators=(",", ":"))),
+        )
+        for page_no, page_text in pages:
+            for chunk in pdf_chunks(note_rel, pdf_rel, ref_line, page_no, page_text):
+                if chunk["id"] in inserted_ids:
+                    continue
+                inserted_ids.add(chunk["id"])
+                insert_chunk(con, chunk, meta, tags, prior_embeddings.get(chunk["id"]))
+
+
+def index(vault: Path, db: Path, force: bool = False, ocr_fn=None, pdf_fn=None) -> tuple[int, int, int]:
     """Refresh chunks and embeddings, touching only changed or missing rows.
 
     ``force`` ignores stored file hashes and re-chunks every note. Use it after a
@@ -201,6 +299,10 @@ def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int,
     is None the engine is resolved from ``RAG_OCR``/``RAG_OCR_ENGINE`` (off by
     default). Passing a function in (as the selftest does with a stub) turns OCR on
     without needing a real engine or the relay.
+
+    ``pdf_fn`` is a ``callable(Path) -> [(page, text)]`` for referenced PDFs; when
+    it is None it is resolved from ``RAG_OCR_PDF`` (off by default, and only when
+    OCR itself is on). A stub turns PDF indexing on without poppler.
     """
     con = connect(db)
     seen = set()
@@ -210,8 +312,14 @@ def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int,
     # When OCR is off, ocr_fn stays None and the image path below is skipped whole.
     if ocr_fn is None and ocr_enabled():
         ocr_fn = make_ocr_fn()
-    image_index = build_image_index(vault, exclude) if ocr_fn is not None else {}
+    # PDFs are a second opt-in on top of OCR (RAG_OCR_PDF): scanned pages need the
+    # OCR engine, and poppler is an extra system dependency image users may lack.
+    if pdf_fn is None and ocr_fn is not None and pdf_enabled():
+        pdf_fn = make_pdf_fn(ocr_fn)
+    exts = IMAGE_EXTS + (PDF_EXTS if pdf_fn is not None else ())
+    name_index = build_attachment_index(vault, exclude, exts) if ocr_fn is not None else {}
     ocr_cache: dict[str, str] = {}  # image byte-hash -> text, dedup across notes this run
+    pdf_cache: dict[str, list] = {}  # pdf byte-hash -> pages, dedup across notes this run
 
     for path in sorted(vault.rglob("*.md")):
         rel_path = path.relative_to(vault)
@@ -230,16 +338,21 @@ def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int,
         for target in extract_wikilinks(text):
             con.execute("INSERT INTO links (src_path, target) VALUES (?, ?)", (rel, target))
         old = con.execute("SELECT hash FROM files WHERE path = ?", (rel,)).fetchone()
-        # Resolve embedded images before the hash-skip: an image can change while
-        # its note does not, so a dirty image must still force the note to re-chunk
-        # (the image chunks live under the note and were deleted with it last time).
+        # Resolve embedded images and referenced PDFs before the hash-skip: either
+        # can change while its note does not, so a dirty attachment must still
+        # force the note to re-chunk (its chunks live under the note and were
+        # deleted with it last time).
         current_images = (
-            resolve_note_images(vault, rel, text, image_index) if ocr_fn is not None else {}
+            resolve_note_images(vault, rel, text, name_index) if ocr_fn is not None else {}
         )
-        # Dirty also covers a recorded image now missing/removed, so its stale OCR
-        # chunk gets cleaned up even when the note text itself did not change.
+        current_pdfs = (
+            resolve_note_pdfs(vault, rel, text, name_index) if pdf_fn is not None else {}
+        )
+        # Dirty also covers a recorded attachment now missing/removed, so its stale
+        # chunks get cleaned up even when the note text itself did not change.
         images_dirty = ocr_fn is not None and note_images_dirty(con, rel, current_images)
-        if old and old[0] == h and not force and not images_dirty:
+        pdfs_dirty = pdf_fn is not None and note_pdfs_dirty(con, rel, current_pdfs)
+        if old and old[0] == h and not force and not images_dirty and not pdfs_dirty:
             continue
 
         meta = chunk_metadata(rel, text, path.stat().st_mtime)
@@ -278,6 +391,11 @@ def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int,
                 con, vault, rel, current_images, ocr_fn, ocr_cache,
                 meta, fm_tags, prior_embeddings, inserted_ids,
             )
+        if pdf_fn is not None:
+            sync_note_pdfs(
+                con, vault, rel, current_pdfs, pdf_fn, pdf_cache,
+                meta, fm_tags, prior_embeddings, inserted_ids,
+            )
         con.execute(
             "INSERT OR REPLACE INTO files (path, hash) VALUES (?, ?)",
             (rel, h),
@@ -291,6 +409,7 @@ def index(vault: Path, db: Path, force: bool = False, ocr_fn=None) -> tuple[int,
         con.execute("DELETE FROM files WHERE path = ?", (rel,))
         con.execute("DELETE FROM links WHERE src_path = ?", (rel,))
         con.execute("DELETE FROM images WHERE note_path = ?", (rel,))
+        con.execute("DELETE FROM pdfs WHERE note_path = ?", (rel,))
 
     backfill_chunk_metadata(con, vault)
     rebuild_fts(con)

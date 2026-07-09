@@ -12,6 +12,8 @@ from pathlib import Path
 
 from vault_rag.config import SHARED_KEY_VARS, SHARED_URL_VARS, resolve_endpoint
 from vault_rag.text import (
+    IMAGE_EXTS,
+    PDF_EXTS,
     chunk_id,
     chunk_metadata,
     extract_image_refs,
@@ -53,12 +55,15 @@ from vault_rag.retrieval import (
     resolve_links,
 )
 from vault_rag.index import (
-    build_image_index,
+    build_attachment_index,
     note_images_dirty,
+    note_pdfs_dirty,
     rebuild_fts,
-    resolve_image_ref,
+    resolve_attachment_ref,
     resolve_note_images,
+    resolve_note_pdfs,
     sync_note_images,
+    sync_note_pdfs,
 )
 from vault_rag.logs import (
     format_citation,
@@ -94,6 +99,8 @@ def selftest():
         assert {"embedding", "embedding_model"} <= cols
         query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
         assert {"question", "retrieval_question", "answer", "latency_ms"} <= query_cols
+        pdf_cols = {row[1] for row in con.execute("PRAGMA table_info(pdfs)")}
+        assert {"note_path", "path", "hash", "pages"} <= pdf_cols
         chunks = list(markdown_chunks(note, "Algorithms.md"))
         assert chunks[0]["heading"] == "Search"
         assert "halves" in chunks[0]["text"]
@@ -532,12 +539,12 @@ def selftest():
             "# Trip\n![diagram](Attachments/a.png)\ntext\n![[b.png]]\n", encoding="utf-8"
         )
         # Resolution: a path ref relative to the note/vault, and a bare Obsidian name.
-        iindex = build_image_index(ivault, set())
+        iindex = build_attachment_index(ivault, set(), IMAGE_EXTS)
         assert iindex["a.png"] == "Attachments/a.png"
-        assert resolve_image_ref("Attachments/a.png", "Trip.md", ivault, iindex) == "Attachments/a.png"
-        assert resolve_image_ref("b.png", "Trip.md", ivault, iindex) == "Attachments/b.png"
-        assert resolve_image_ref("../../etc/passwd.png", "Trip.md", ivault, iindex) is None
-        assert resolve_image_ref("nope.png", "Trip.md", ivault, iindex) is None
+        assert resolve_attachment_ref("Attachments/a.png", "Trip.md", ivault, iindex) == "Attachments/a.png"
+        assert resolve_attachment_ref("b.png", "Trip.md", ivault, iindex) == "Attachments/b.png"
+        assert resolve_attachment_ref("../../etc/passwd.png", "Trip.md", ivault, iindex) is None
+        assert resolve_attachment_ref("nope.png", "Trip.md", ivault, iindex) is None
         itext = inote.read_text(encoding="utf-8")
         current = resolve_note_images(ivault, "Trip.md", itext, iindex)
         assert list(current) == ["Attachments/a.png", "Attachments/b.png"]
@@ -606,6 +613,60 @@ def selftest():
             "SELECT 1 FROM chunks WHERE path = ? AND image_path = ?",
             ("Trip.md", "Attachments/b.png"),
         ).fetchone()
+        # PDF-3: incremental PDF plumbing, end to end but offline (stub pdf_fn, no
+        # poppler). A note linking one PDF; pages become chunks with a "file.pdf
+        # p.N" heading and a #page=N anchor in image_path.
+        pdf_file = ivault / "Attachments" / "manual.pdf"
+        pdf_file.write_bytes(b"%PDF-v1")
+        pnote = ivault / "Reading.md"
+        pnote.write_text("# Reading\nintro\n[[manual.pdf]]\n", encoding="utf-8")
+        pindex = build_attachment_index(ivault, set(), IMAGE_EXTS + PDF_EXTS)
+        assert pindex["manual.pdf"] == "Attachments/manual.pdf"
+        ptext = pnote.read_text(encoding="utf-8")
+        pcur = resolve_note_pdfs(ivault, "Reading.md", ptext, pindex)
+        assert list(pcur) == ["Attachments/manual.pdf"]
+        assert pcur["Attachments/manual.pdf"][0] == 3  # the link's line in the note
+        # A counting stub proves extraction runs once per new/changed PDF.
+        pdf_calls = []
+
+        def counting_pdf(path):
+            pdf_calls.append(path.name)
+            return [(1, f"PAGE1<{path.name}>"), (2, f"PAGE2<{path.name}>")]
+
+        pmeta = chunk_metadata("Reading.md", ptext, 0)
+
+        def psync(pdfs, fn, cache):
+            icon.execute("DELETE FROM chunks WHERE path = ?", ("Reading.md",))
+            sync_note_pdfs(icon, ivault, "Reading.md", pdfs, fn, cache, pmeta, [], {}, set())
+
+        assert note_pdfs_dirty(icon, "Reading.md", pcur)
+        psync(pcur, counting_pdf, {})
+        assert pdf_calls == ["manual.pdf"]
+        pdf_rows = icon.execute(
+            "SELECT heading, text, image_path, start_line, end_line FROM chunks "
+            "WHERE path = ? ORDER BY heading",
+            ("Reading.md",),
+        ).fetchall()
+        assert pdf_rows == [
+            ("manual.pdf p.1", "PAGE1<manual.pdf>", "Attachments/manual.pdf#page=1", 3, 3),
+            ("manual.pdf p.2", "PAGE2<manual.pdf>", "Attachments/manual.pdf#page=2", 3, 3),
+        ]
+        # Unchanged bytes: not dirty, and a re-sync reuses the cached page text.
+        assert not note_pdfs_dirty(
+            icon, "Reading.md", resolve_note_pdfs(ivault, "Reading.md", ptext, pindex)
+        )
+        pdf_calls.clear()
+        psync(resolve_note_pdfs(ivault, "Reading.md", ptext, pindex), counting_pdf, {})
+        assert pdf_calls == []
+        assert icon.execute(
+            "SELECT COUNT(*) FROM chunks WHERE path = ?", ("Reading.md",)
+        ).fetchone()[0] == 2
+        # Changed bytes force re-extraction, exactly like a changed image.
+        pdf_file.write_bytes(b"%PDF-v2-different")
+        pcur_v2 = resolve_note_pdfs(ivault, "Reading.md", ptext, pindex)
+        assert note_pdfs_dirty(icon, "Reading.md", pcur_v2)
+        psync(pcur_v2, counting_pdf, {})
+        assert pdf_calls == ["manual.pdf"]
         con.execute(
             """
             INSERT INTO chunks

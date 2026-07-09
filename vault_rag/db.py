@@ -126,6 +126,21 @@ def connect(db: Path) -> sqlite3.Connection:
         )
         """
     )
+    # PDF incremental cache, the `images` twin: one row per (note, referenced
+    # PDF). `hash` is the PDF's byte sha256 so extraction/OCR reruns only when
+    # the file changes; `pages` caches the per-page text as a JSON array of
+    # [page, text] pairs so re-chunking a note reuses it without touching poppler.
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pdfs (
+          note_path TEXT NOT NULL,
+          path TEXT NOT NULL,
+          hash TEXT NOT NULL,
+          pages TEXT,
+          PRIMARY KEY (note_path, path)
+        )
+        """
+    )
     query_cols = {row[1] for row in con.execute("PRAGMA table_info(queries)")}
     if "candidate_n" not in query_cols:
         con.execute("ALTER TABLE queries ADD COLUMN candidate_n INTEGER")

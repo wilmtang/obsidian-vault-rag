@@ -10,7 +10,7 @@ from pathlib import Path
 from vault_rag.config import DEFAULT_CANDIDATES
 from vault_rag.db import connect
 from vault_rag.retrieval import no_match_message, parse_since, search_con
-from vault_rag.logs import _fmt_num
+from vault_rag.logs import _fmt_num, format_citation
 
 
 # ---- MCP server (stdio JSON-RPC) -------------------------------------------
@@ -112,9 +112,9 @@ def format_mcp_matches(matches: list[dict]) -> str:
     """Render search matches for an agent: citation header plus full chunk text."""
     blocks = []
     for i, m in enumerate(matches, 1):
-        heading = f" - {m['heading']}" if m.get("heading") else ""
+        heading = "" if m.get("image_path") or not m.get("heading") else f" - {m['heading']}"
         blocks.append(
-            f"[{i}] {m['path']}:{m['start_line']}-{m['end_line']}{heading}\n"
+            f"[{i}] {format_citation(m)}{heading}\n"
             f"source={m.get('source', '')} score={_fmt_num(m.get('score'), '.3f')}\n"
             f"{m['text']}"
         )

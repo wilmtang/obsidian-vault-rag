@@ -19,16 +19,33 @@ def _fmt_num(value, spec: str) -> str:
     return format(value, spec) if isinstance(value, (int, float)) else "-"
 
 
+def format_citation(match: dict) -> str:
+    """Source location for one match: a ``path:start-end`` line range for a normal
+    Markdown chunk, or ``note.md:line (image: file.png)`` for a chunk whose text
+    came from OCR of an embedded image (its line is the embed's line in the note)."""
+    image = match.get("image_path")
+    if image:
+        return f"{match['path']}:{match['start_line']} (image: {Path(image).name})"
+    return f"{match['path']}:{match['start_line']}-{match['end_line']}"
+
+
+def _heading_suffix(match: dict, sep: str) -> str:
+    """Trailing ``{sep}{heading}`` for a match, suppressed for image chunks whose
+    heading is just the filename the citation already shows."""
+    if match.get("image_path") or not match.get("heading"):
+        return ""
+    return f"{sep}{match['heading']}"
+
+
 def format_search_results(matches: list[dict]) -> str:
     """Render `search` output: one header line per match plus a snippet, no LLM."""
     if not matches:
         return "No chunks matched."
     lines = []
     for rank, m in enumerate(matches, 1):
-        heading = f"  {m['heading']}" if m.get("heading") else ""
         lines.append(
             f"{rank}\t{_fmt_num(m.get('score'), '.3f')}\t{m.get('source', '')}\t"
-            f"{m['path']}:{m['start_line']}-{m['end_line']}{heading}"
+            f"{format_citation(m)}{_heading_suffix(m, '  ')}"
         )
         lines.append(f"\t{snippet(m.get('text', ''))}")
     return "\n".join(lines)
@@ -71,8 +88,8 @@ def log_query(
             """
             INSERT INTO query_matches
               (query_id, rank, chunk_id, path, heading, start_line, end_line,
-               distance, score, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               distance, score, source, image_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 query_id,
@@ -85,6 +102,7 @@ def log_query(
                 match.get("distance"),
                 match.get("score"),
                 match.get("source"),
+                match.get("image_path"),
             ),
         )
     con.commit()
@@ -119,7 +137,8 @@ def query_detail(db: Path, query_id: int):
         return None
     matches = con.execute(
         """
-        SELECT rank, chunk_id, path, heading, start_line, end_line, distance, score, source
+        SELECT rank, chunk_id, path, heading, start_line, end_line, distance, score,
+               source, image_path
         FROM query_matches WHERE query_id = ? ORDER BY rank
         """,
         (query_id,),
@@ -150,11 +169,17 @@ def format_query_detail(row, matches) -> str:
         lines.append(f"retrieval: {retrieval_question}")
     lines.append(f"limit={limit_n} candidates={candidate_n} chat={chat_model} embed={embed_model}")
     lines.append(f"matches ({len(matches)}):")
-    for rank, chunk_id, path, heading, start_line, end_line, distance, score, source in matches:
-        head = f"  {heading}" if heading else ""
+    for rank, chunk_id, path, heading, start_line, end_line, distance, score, source, image_path in matches:
+        m = {
+            "path": path,
+            "heading": heading,
+            "start_line": start_line,
+            "end_line": end_line,
+            "image_path": image_path,
+        }
         lines.append(
             f"  [{rank}] {source or ''}\tdist={_fmt_num(distance, '.4f')} "
-            f"score={_fmt_num(score, '.3f')}\t{path}:{start_line}-{end_line}{head}"
+            f"score={_fmt_num(score, '.3f')}\t{format_citation(m)}{_heading_suffix(m, '  ')}"
         )
     lines.append("")
     lines.append("answer:")

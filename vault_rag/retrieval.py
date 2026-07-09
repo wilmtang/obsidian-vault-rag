@@ -84,7 +84,7 @@ def vec_search(
     rows = con.execute(
         """
         SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text,
-               c.folder, c.filename, c.tags, c.modified_at, v.distance
+               c.folder, c.filename, c.tags, c.modified_at, c.image_path, v.distance
         FROM vec_chunks v
         JOIN chunks c ON c.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ?
@@ -104,7 +104,8 @@ def vec_search(
             "filename": row[7] or "",
             "tags": decode_tags(row[8]),
             "modified_at": row[9],
-            "distance": row[10],
+            "image_path": row[10],
+            "distance": row[11],
             "source": "vector",
         }
         for row in rows
@@ -192,7 +193,7 @@ def fts_search(
           LIMIT ?
         )
         SELECT c.id, c.path, c.heading, c.start_line, c.end_line, c.text,
-               c.folder, c.filename, c.tags, c.modified_at, hits.bm25_score
+               c.folder, c.filename, c.tags, c.modified_at, c.image_path, hits.bm25_score
         FROM hits
         JOIN chunks c ON c.id = hits.id
         ORDER BY hits.bm25_score
@@ -211,7 +212,8 @@ def fts_search(
             "filename": row[7] or "",
             "tags": decode_tags(row[8]),
             "modified_at": row[9],
-            "score": row[10],
+            "image_path": row[10],
+            "score": row[11],
             "source": "keyword",
         }
         for row in rows

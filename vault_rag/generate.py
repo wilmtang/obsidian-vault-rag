@@ -14,14 +14,13 @@ from vault_rag.text import keyword_terms
 from vault_rag.db import connect
 from vault_rag.relay import post_json, post_stream, stream_enabled
 from vault_rag.retrieval import no_match_message, parse_since, search_con
-from vault_rag.logs import log_query
+from vault_rag.logs import format_citation, log_query
 
 
 def format_context(matches: list[dict]) -> str:
     # Numbered context makes citations cheap: the model can cite [1], [2], etc.
     return "\n\n".join(
-        f"[{i}] {m['path']}:{m['start_line']}-{m['end_line']}\n{m['text']}"
-        for i, m in enumerate(matches, 1)
+        f"[{i}] {format_citation(m)}\n{m['text']}" for i, m in enumerate(matches, 1)
     )
 
 
@@ -201,8 +200,8 @@ def print_markdown(text: str):
 def sources_markdown(matches: list[dict]) -> str:
     lines = ["## Sources"]
     for i, match in enumerate(matches, 1):
-        heading = f" - {match['heading']}" if match.get("heading") else ""
-        lines.append(f"[{i}] {match['path']}:{match['start_line']}-{match['end_line']}{heading}")
+        heading = "" if match.get("image_path") or not match.get("heading") else f" - {match['heading']}"
+        lines.append(f"[{i}] {format_citation(match)}{heading}")
     return "\n".join(lines)
 
 

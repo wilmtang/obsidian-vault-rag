@@ -59,15 +59,21 @@ from vault_rag.index import (
     sync_note_images,
 )
 from vault_rag.logs import (
+    format_citation,
     format_query_detail,
     format_search_results,
     log_query,
     query_detail,
     snippet,
 )
-from vault_rag.generate import chat_messages, conversation_query, sources_markdown
+from vault_rag.generate import (
+    chat_messages,
+    conversation_query,
+    format_context,
+    sources_markdown,
+)
 from vault_rag.evals import eval_hit, eval_metrics, first_hit_rank
-from vault_rag.mcp_server import mcp_handle
+from vault_rag.mcp_server import format_mcp_matches, mcp_handle
 from vault_rag.schedule import cron_line, launchd_plist, parse_hhmm
 
 
@@ -287,6 +293,39 @@ def selftest():
         assert "1\t0.500\tvector+keyword\tA.md:1-2  Search" in rendered
         assert "Binary search halves a list." in rendered
         assert format_search_results([]) == "No chunks matched."
+        # OCR-4: image-aware citations. An OCR chunk cites the embed's line and the
+        # image filename; a normal chunk keeps its line range. The filename heading
+        # is suppressed everywhere (it would just repeat the "(image: ...)" tag).
+        img_match = {
+            "path": "engine-maintenance.md",
+            "heading": "image-66.png",
+            "start_line": 120,
+            "end_line": 120,
+            "image_path": "Attachments/image-66.png",
+            "text": "banjo bolt torque 437 in-lb",
+            "score": 0.9,
+            "source": "vector",
+        }
+        cite = "engine-maintenance.md:120 (image: image-66.png)"
+        assert format_citation(img_match) == cite
+        assert format_citation({"path": "A.md", "start_line": 1, "end_line": 2}) == "A.md:1-2"
+        assert cite in format_search_results([img_match])
+        assert " - image-66.png" not in format_search_results([img_match])
+        assert cite in sources_markdown([img_match])
+        assert cite in format_context([img_match])
+        assert cite in format_mcp_matches([img_match])
+        # It round-trips through the query log into `logs --id N`.
+        img_qid = log_query(
+            con,
+            "banjo bolt torque?",
+            1,
+            1,
+            "vector",
+            [{**img_match, "id": "img1", "distance": 0.2}],
+            "437 in-lb.",
+            0.01,
+        )
+        assert cite in format_query_detail(*query_detail(db, img_qid))
         assert extract_tags("# Search\nUse #algorithm and #cs/search") == [
             "algorithm",
             "cs/search",

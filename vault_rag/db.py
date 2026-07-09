@@ -82,11 +82,15 @@ def connect(db: Path) -> sqlite3.Connection:
           distance REAL,
           score REAL,
           source TEXT,
+          image_path TEXT,
           PRIMARY KEY (query_id, rank),
           FOREIGN KEY (query_id) REFERENCES queries(id)
         )
         """
     )
+    qm_cols = {row[1] for row in con.execute("PRAGMA table_info(query_matches)")}
+    if "image_path" not in qm_cols:
+        con.execute("ALTER TABLE query_matches ADD COLUMN image_path TEXT")
     con.execute(
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(

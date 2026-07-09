@@ -3,3 +3,6 @@
 # Mirrors pyproject.toml / uv.lock for pip users; uv is the recommended workflow.
 sqlite-vec==0.1.9
 certifi>=2024.2.2
+# Apple Vision OCR engine (macOS only); other platforms fall back to the
+# `tesseract` binary. PDF support additionally needs poppler system binaries.
+ocrmac>=1.0.0 ; sys_platform == "darwin"

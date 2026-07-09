@@ -4,7 +4,9 @@
 set -euo pipefail
 
 # Daily wrapper for the vault RAG indexer. The indexer itself decides what
-# changed; this script only handles scheduling glue (locking and logging). It is
+# changed; this script handles scheduling glue (locking and logging) and turns
+# OCR + PDF ingestion on for the scheduled run so images and referenced PDFs are
+# kept searchable without anyone remembering to set the flags. It is
 # self-contained: RAG_DIR defaults to the repo this script lives in, so a
 # scheduler can invoke it by absolute path from any working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,6 +46,36 @@ trap 'rm -rf "$LOCK_DIR"' EXIT
     echo "Python venv not found or not executable: $PYTHON" >&2
     exit 1
   fi
+
+  # OCR + PDF are on for the scheduled index. The Apple Vision OCR engine ships in
+  # the venv (the ocrmac dependency), but PDF text extraction (poppler) and the
+  # tesseract OCR fallback are system binaries pip cannot provide, so install them
+  # once via Homebrew if missing. launchd hands us a minimal PATH, so surface the
+  # usual Homebrew bin dirs first; the whole step is best-effort — a brew hiccup
+  # must never block the nightly index.
+  for brew_bin in /opt/homebrew/bin /usr/local/bin; do
+    [[ -d "$brew_bin" && ":$PATH:" != *":$brew_bin:"* ]] && PATH="$brew_bin:$PATH"
+  done
+  export PATH
+  if command -v brew >/dev/null 2>&1; then
+    missing=()
+    command -v pdftotext >/dev/null 2>&1 || missing+=(poppler)
+    command -v tesseract >/dev/null 2>&1 || missing+=(tesseract)
+    if (( ${#missing[@]} )); then
+      echo "installing OCR/PDF system deps via brew: ${missing[*]}"
+      brew install "${missing[@]}" || echo "warning: brew install ${missing[*]} failed; continuing" >&2
+    fi
+  fi
+  export RAG_OCR="${RAG_OCR:-1}"
+  # Only enable PDF ingestion when poppler is actually present: RAG_OCR_PDF=1
+  # without pdftotext/pdftoppm aborts the whole index (pdf.require_poppler is fatal
+  # by design), so a missing binary degrades to OCR-only instead of failing.
+  if command -v pdftotext >/dev/null 2>&1 && command -v pdftoppm >/dev/null 2>&1; then
+    export RAG_OCR_PDF="${RAG_OCR_PDF:-1}"
+  else
+    echo "poppler (pdftotext/pdftoppm) not found; indexing with OCR only, PDF off" >&2
+  fi
+
   "$PYTHON" rag.py index
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] finished vault RAG daily index"
 } >>"$LOG_FILE" 2>&1

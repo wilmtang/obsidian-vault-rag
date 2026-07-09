@@ -935,8 +935,8 @@ config format.
 ### Why hand-rolled, not the SDK
 
 The official `mcp` SDK would pull pydantic, anyio, and their transitive
-dependencies into a project whose entire premise is one file and one non-stdlib
-dependency (`sqlite-vec`, plus `certifi` for TLS). The protocol surface actually
+dependencies into a project with a deliberately small dependency set (`sqlite-vec`,
+`certifi` for TLS, and a local OCR engine). The protocol surface actually
 needed here — `initialize`, `tools/list`, `tools/call`, `ping` — is small and
 has been stable across recent spec versions, so it is a few dozen lines of
 stdlib JSON handling. Paying a dependency tree to avoid that code is the wrong
@@ -1054,11 +1054,15 @@ RAG_OCR_ENGINE=auto       # auto | apple | tesseract
 RAG_OCR_LANG=eng          # tesseract language(s), e.g. eng+deu (Apple ignores it)
 ```
 
-`auto` prefers **Apple Vision** (best free local quality; `pip install ocrmac`,
-macOS only) and falls back to the **`tesseract`** binary (`brew install tesseract`
-/ your package manager). Both are local, so no image leaves the machine — the
-dependency cost is the reason OCR is opt-in rather than built in. The first run
-after enabling OCR is a one-time backfill that embeds every image's text. Non-text
+`auto` prefers **Apple Vision** and falls back to the **`tesseract`** binary. The
+Apple Vision engine now ships by default (the `ocrmac` dependency, macOS only), so
+`uv sync` / `pip install -r requirements.txt` installs it out of the box; the
+tesseract fallback is a system binary (`brew install tesseract` / your package
+manager) for non-macOS or non-Apple use. Both are local, so no image leaves the
+machine — the runtime stays opt-in for manual runs (nothing is processed unless
+you ask), while the [scheduled index](#scheduled-indexing) turns it on
+automatically. The first run after enabling OCR is a one-time backfill that embeds
+every image's text. Non-text
 images (diagrams/photos with no readable text) yield nothing and are skipped;
 image *description* is out of scope (see `OCR_PLAN.md`).
 
@@ -1080,7 +1084,9 @@ RAG_OCR_PDF_MAX_PAGES=100  # per-PDF page cap (skips the rest with a stderr note
 ```
 
 Requires poppler's `pdftotext`/`pdftoppm` binaries (`brew install poppler` / your
-package manager) — a missing binary fails fast with that hint. Everything is
+package manager) — a missing binary fails fast with that hint, so the
+[scheduled index](#scheduled-indexing) installs poppler via Homebrew for you and
+only turns PDF on once it is present. Everything is
 local and incremental: a PDF is reprocessed only when its bytes change (tracked
 in a `pdfs` table, per-page text cached), a note re-chunks when a PDF it
 references changes, and a broken or encrypted PDF is warned about and skipped
@@ -1103,8 +1109,8 @@ uv sync                 # resolves and installs from uv.lock into .venv
 uv run python rag.py index
 ```
 
-`uv sync` creates `.venv` and installs `sqlite-vec` and `certifi` from the pinned
-`uv.lock`. uv's own managed CPython builds (python-build-standalone) **do** ship
+`uv sync` creates `.venv` and installs `sqlite-vec`, `certifi`, and (on macOS)
+the `ocrmac` OCR engine from the pinned `uv.lock`. uv's own managed CPython builds (python-build-standalone) **do** ship
 with loadable SQLite extensions enabled — verified with `sqlite-vec` — so a plain
 `uv sync` on a fresh machine works with no extra setup. Optionally pin the version
 for reproducibility:
@@ -1191,6 +1197,15 @@ timestamped log under `~/.local/state/vault-rag/logs` (override with
 `RAG_LOG_DIR`). The wrapper derives the repo path from its own location, so it
 runs correctly no matter where the scheduler invokes it from.
 
+The scheduled run indexes with **OCR and PDF enabled** (`RAG_OCR=1` and, when
+poppler is present, `RAG_OCR_PDF=1`) so images and referenced PDFs stay
+searchable without anyone setting the flags. The Apple Vision OCR engine is
+already in the venv; the wrapper additionally installs poppler (for PDF text) and
+tesseract (the OCR fallback) via Homebrew if they are missing. This is
+best-effort — a brew failure never blocks the index, and if poppler still is not
+found the run proceeds with OCR only rather than aborting. Export `RAG_OCR=0` (or
+`RAG_OCR_PDF=0`) into the job's environment to opt back out.
+
 ## Verification
 
 Local self-check:
@@ -1230,13 +1245,15 @@ That tests:
 
 Current deliberate limits:
 
-1. OCR is opt-in and off by default. Set `RAG_OCR=1` to make text inside
-   embedded images (`png/jpg/jpeg/webp`) searchable; it uses a local engine
-   (Apple Vision, else the `tesseract` binary — see `RAG_OCR_ENGINE`) so no image
-   leaves the machine, and only images embedded in notes are processed. PDFs are
-   a second opt-in on top (`RAG_OCR_PDF=1`, poppler required) covering referenced
-   PDFs only; describing non-text images (diagrams/photos) is still out of
-   scope — see `OCR_PLAN.md`.
+1. OCR runs only when asked. The Apple Vision engine ships by default and the
+   [scheduled index](#scheduled-indexing) enables OCR + PDF automatically, but a
+   manual `index` leaves them off unless you set `RAG_OCR=1` (and `RAG_OCR_PDF=1`).
+   Text inside embedded images (`png/jpg/jpeg/webp`) is made searchable with a
+   local engine (Apple Vision, else the `tesseract` binary — see `RAG_OCR_ENGINE`)
+   so no image leaves the machine, and only images embedded in notes are processed.
+   PDFs ride on the OCR engine (`RAG_OCR_PDF=1`, poppler required) and cover
+   referenced PDFs only; describing non-text images (diagrams/photos) is still out
+   of scope — see `OCR_PLAN.md`.
 2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
    `tags:`, outbound `[[wikilinks]]`, and image/PDF references (for OCR) are
    parsed; backlinks (the reverse direction) are not.

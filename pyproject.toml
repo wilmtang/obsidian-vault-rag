@@ -11,6 +11,13 @@ authors = [{ name = "wilmtang", email = "wilm.tang@outlook.com" }]
 dependencies = [
     "sqlite-vec==0.1.9",
     "certifi>=2024.2.2",
+    # OCR ships by default so image and scanned-PDF-page text is searchable out of
+    # the box and the scheduled index can turn OCR + PDF on with no manual setup.
+    # ocrmac is the Apple Vision engine (macOS only); on other platforms OCR falls
+    # back to the `tesseract` system binary. The PDF path additionally needs
+    # poppler's pdftotext/pdftoppm — system binaries the daily-index wrapper
+    # installs via the platform package manager (see scripts/daily-index.sh).
+    "ocrmac>=1.0.0 ; sys_platform == 'darwin'",
 ]
 
 # This is a single-script tool, not an installable library, so uv only manages the

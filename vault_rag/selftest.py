@@ -15,6 +15,7 @@ from vault_rag.text import (
     chunk_id,
     chunk_metadata,
     extract_image_refs,
+    extract_pdf_refs,
     extract_tags,
     extract_wikilinks,
     frontmatter_tags,
@@ -415,6 +416,31 @@ def selftest():
         ]
         # A note with no embeds yields nothing; a bare link (no leading !) is not one.
         assert extract_image_refs("[not an embed](image.png)\nplain text") == []
+        # PDF-1: referenced-PDF extraction. Unlike images, plain links count too
+        # (linking is the common Obsidian idiom for PDFs); #page anchors are
+        # stripped; fenced code, remote URLs, and non-PDF targets are skipped.
+        pdf_doc = (
+            "# Docs\n"  # 1
+            "![[manual.pdf]]\n"  # 2
+            "see [[Attachments/spec.pdf#page=12]] too\n"  # 3
+            "[the report](./reports/q3%20report.pdf)\n"  # 4
+            "![embedded](scan.pdf#page=2)\n"  # 5
+            "[remote](https://example.com/x.pdf)\n"  # 6
+            "[[NotAPdf]] and ![img](image-66.png)\n"  # 7
+            "```\n"  # 8
+            "[[fenced.pdf]]\n"  # 9
+            "```\n"  # 10
+        )
+        assert extract_pdf_refs(pdf_doc) == [
+            ("manual.pdf", 2),
+            ("Attachments/spec.pdf", 3),
+            ("reports/q3 report.pdf", 4),
+            ("scan.pdf", 5),
+        ]
+        # The same doc through the image extractor still sees only the image, and
+        # the pdf extractor never picks up image embeds.
+        assert extract_image_refs(pdf_doc) == [("image-66.png", 7)]
+        assert extract_pdf_refs("plain text, no refs") == []
         # OCR-2: engine selection is pure and injectable. `auto` prefers Apple
         # Vision on macOS, falls back to tesseract, and errors when neither exists;
         # an explicit engine wins; an unknown engine name is rejected.

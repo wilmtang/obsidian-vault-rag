@@ -218,40 +218,50 @@ def extract_wikilinks(text: str) -> list[str]:
     return sorted(set(targets))
 
 
-# Raster formats OCR can read; a ref with any other extension (e.g. .pdf, .svg,
+# Raster formats OCR can read; an embed with any other extension (e.g. .svg,
 # .gif) is not treated as an embeddable image for OCR (see OCR_PLAN scope).
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
-# One embedded-image reference: the target inside ``![alt](target)`` (Markdown) or
-# ``![[target]]`` (Obsidian). Links (``[text](url)``, no leading ``!``) are ignored.
-_MD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
-_WIKI_IMAGE = re.compile(r"!\[\[([^\]|#\n]+)")
+# PDF references get their own ingestion path: embedded-text extraction plus
+# scanned-page OCR (OCR_PLAN Phase 3).
+PDF_EXTS = (".pdf",)
+
+# Embed targets: ``![alt](target)`` (Markdown) or ``![[target]]`` (Obsidian).
+_MD_EMBED = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+_WIKI_EMBED = re.compile(r"!\[\[([^\]|#\n]+)")
+# Plain-link targets: the same shapes without the leading ``!``. Only PDF
+# extraction uses these — see extract_pdf_refs.
+_MD_LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
+_WIKI_LINK = re.compile(r"(?<!!)\[\[([^\]|#\n]+)")
 
 
-def _clean_image_ref(raw: str) -> str | None:
-    """Normalize one raw embed target to a vault-relative raster-image ref, or None
-    for a remote URL or an unsupported format. Strips a Markdown title, angle
-    brackets, URL-encoding, and a leading ``./``."""
+def _clean_ref(raw: str, exts: tuple[str, ...]) -> str | None:
+    """Normalize one raw link/embed target to a vault-relative file ref with an
+    expected extension, or None for a remote URL or another format. Strips a
+    Markdown title, angle brackets, an Obsidian ``#page=N``/heading anchor,
+    URL-encoding, and a leading ``./``."""
     ref = raw.strip()
     if ref.startswith("<"):
         ref = ref[1:].split(">", 1)[0]
     else:
         # Markdown allows a title: ``![alt](path "title")`` — keep only the path.
         ref = re.split(r"\s", ref, 1)[0]
+    # Split the anchor before URL-decoding so an encoded ``%23`` in a filename is
+    # not mistaken for one; Obsidian writes anchors literally (``file.pdf#page=3``).
+    ref = ref.split("#", 1)[0]
     ref = urllib.parse.unquote(ref).strip()
     if not ref or "://" in ref:  # skip http(s):// and other remote schemes
         return None
-    if not ref.lower().endswith(IMAGE_EXTS):
+    if not ref.lower().endswith(exts):
         return None
     return ref[2:] if ref.startswith("./") else ref
 
 
-def extract_image_refs(text: str) -> list[tuple[str, int]]:
-    """Extract embedded raster-image references with their 1-based line numbers, in
-    document order. Handles Markdown ``![alt](path)`` and Obsidian ``![[image]]``
-    embeds; skips fenced code blocks (so a path in a code sample is not indexed),
-    remote URLs, and non-raster formats. Mirrors ``extract_wikilinks`` but keeps
-    line numbers so an OCR chunk can cite the embed's location in the note."""
+def _extract_refs(text: str, patterns, exts: tuple[str, ...]) -> list[tuple[str, int]]:
+    """Shared fence-aware scan behind extract_image_refs / extract_pdf_refs: match
+    each pattern line by line outside fenced code blocks (so a path in a code
+    sample is not indexed), keeping 1-based line numbers so a derived chunk can
+    cite the reference's location in the note."""
     refs: list[tuple[str, int]] = []
     in_fence = False
     fence_marker = ""
@@ -266,12 +276,30 @@ def extract_image_refs(text: str) -> list[tuple[str, int]]:
             in_fence = True
             fence_marker = token
             continue
-        for pattern in (_MD_IMAGE, _WIKI_IMAGE):
+        for pattern in patterns:
             for raw in pattern.findall(line):
-                ref = _clean_image_ref(raw)
+                ref = _clean_ref(raw, exts)
                 if ref:
                     refs.append((ref, line_no))
     return refs
+
+
+def extract_image_refs(text: str) -> list[tuple[str, int]]:
+    """Extract embedded raster-image references with their 1-based line numbers, in
+    document order. Handles Markdown ``![alt](path)`` and Obsidian ``![[image]]``
+    embeds; skips remote URLs and non-raster formats. Plain links to images do not
+    count — an image that is not embedded is rarely note content."""
+    return _extract_refs(text, (_MD_EMBED, _WIKI_EMBED), IMAGE_EXTS)
+
+
+def extract_pdf_refs(text: str) -> list[tuple[str, int]]:
+    """Extract referenced-PDF targets with their 1-based line numbers, in document
+    order. Unlike images, plain links count too (``[[manual.pdf]]``,
+    ``[manual](manual.pdf)``): linking rather than embedding is the common Obsidian
+    idiom for PDFs, and either form is a deliberate reference — only referenced
+    PDFs are ever indexed, never loose files (OCR_PLAN O4/O6). A ``#page=N``
+    anchor is stripped from the target."""
+    return _extract_refs(text, (_MD_EMBED, _WIKI_EMBED, _MD_LINK, _WIKI_LINK), PDF_EXTS)
 
 
 def encode_tags(tags: list[str]) -> str:

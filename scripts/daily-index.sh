@@ -10,7 +10,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAG_DIR="${RAG_DIR:-$(dirname "$SCRIPT_DIR")}"
 PYTHON="${PYTHON:-$RAG_DIR/.venv/bin/python}"
+
+# The scheduler invokes us with a bare environment, so `.env` is not exported
+# here — only the Python side reads it. Mirror config.py: pull RAG_LOG_DIR from
+# the repo `.env` unless it is already exported (an exported value wins).
+ENV_FILE="$RAG_DIR/.env"
+if [[ -z "${RAG_LOG_DIR:-}" && -f "$ENV_FILE" ]]; then
+  RAG_LOG_DIR="$(sed -n 's/^[[:space:]]*RAG_LOG_DIR[[:space:]]*=[[:space:]]*//p' "$ENV_FILE" | tail -n1)"
+  RAG_LOG_DIR="${RAG_LOG_DIR%[[:space:]]}"        # trailing whitespace
+  RAG_LOG_DIR="${RAG_LOG_DIR%\"}"; RAG_LOG_DIR="${RAG_LOG_DIR#\"}"  # surrounding "
+  RAG_LOG_DIR="${RAG_LOG_DIR%\'}"; RAG_LOG_DIR="${RAG_LOG_DIR#\'}"  # surrounding '
+fi
+
 LOG_DIR="${RAG_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vault-rag/logs}"
+LOG_DIR="${LOG_DIR/#\~\//$HOME/}"  # a ~ from a variable value is not auto-expanded
 LOCK_DIR="${TMPDIR:-/tmp}/vault-rag-index.lock"
 LOG_FILE="$LOG_DIR/index_$(date +'%Y-%m-%d_%H-%M-%S').log"
 

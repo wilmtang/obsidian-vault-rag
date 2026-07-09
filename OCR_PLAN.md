@@ -111,6 +111,29 @@ is the project's stated design value. That is the actual reason OCR is a non-goa
 today — not difficulty. A pluggable `RAG_OCR_ENGINE` keeps the core dependency
 list unchanged for users who don't opt in.
 
+### Dependency weight, concretely
+
+The EasyOCR/PaddleOCR "heavy" label is worth quantifying, because it is the whole
+reason they rank last. The weight is the **deep-learning framework**, not the OCR
+logic or the models (sizes approximate, version-dependent):
+
+- **EasyOCR** pulls in **PyTorch** (`torch` + `torchvision`), plus `opencv`,
+  `scikit-image`, `scipy`, `numpy`, `shapely`, `pyclipper`. Installed footprint
+  **~1.5–2.5 GB**, dominated by torch; on Linux x86 a default `pip install torch`
+  also drags in NVIDIA CUDA libs unless the CPU-only wheel is pinned. Detection +
+  recognition models download on first run (~90–180 MB).
+- **PaddleOCR** pulls in **PaddlePaddle**, plus `opencv`, `shapely`, `pyclipper`.
+  Installed footprint **~1–1.5 GB**. Its *models* are genuinely tiny (the PP-OCR
+  mobile det+rec models are a few MB combined) — the framework is the weight.
+  Historically the rougher install on Apple Silicon / macOS ARM.
+
+For scale: Tesseract adds tens of MB (system binary + a tiny pip shim), and Apple
+Vision adds ~nothing (built into macOS). So these two are **1–2 orders of
+magnitude heavier** than the other local options, and a `torch`/`paddlepaddle`
+dependency is larger than this repo's entire current dependency tree combined.
+They only earn their weight for high-quality **local** OCR on **Linux** (no Apple
+Vision) when a cloud vision-LLM is ruled out by O1.
+
 ---
 
 ## Phasing
@@ -146,8 +169,13 @@ list unchanged for users who don't opt in.
   and paid. There is no option that is simultaneously portable, high-quality,
   free, and dependency-light. Pluggable engine defers the choice to the user.
 - **Note context vs. clean citation** (data-model A vs. B).
-- **OCR-only vs. describe** — pure OCR silently drops diagrams/photos with no
-  text; an LLM can describe them but at cost and non-determinism.
+- **OCR-only vs. describe vs. hybrid** — pure OCR silently drops diagrams/photos
+  with no text; a vision model can describe them but at cost, non-determinism, and
+  hallucination risk (false "evidence" in a grounded-citation system); a hybrid
+  (OCR first, describe only when OCR returns empty) caps the vision cost to the
+  genuinely non-textual images. Description *can* run locally, but only by taking
+  on dependency weight + hardware + lower quality — there is no Apple-Vision-grade
+  free local captioner (see O3).
 - **Coverage vs. noise** — indexing loose/unreferenced images (icons, logos,
   UI screenshots) can pollute retrieval with junk text.
 
@@ -159,24 +187,48 @@ list unchanged for users who don't opt in.
   (rules out the vision-LLM path), or is a cloud multimodal model acceptable?
   What is the default engine — Tesseract (portable) or Apple Vision (this
   machine, higher quality)?
+  - should be local only, use apple vision first, but if not use tesseract
 - **O2 — Dependency tolerance.** Which added dependency is least objectionable
   given the "boring, minimal-deps" ethos: a system `tesseract` binary, `pyobjc`,
   or "none, but requires a multimodal endpoint"?
 - **O3 — Non-text images.** For images with little/no text (diagrams, photos),
-  do nothing (OCR yields empty), or use a vision model to *describe* them so
-  they're still retrievable?
+  there are three options, not two:
+  1. **Do nothing** — OCR yields empty, the image is dropped from retrieval
+     (deterministic, free, local, but silently invisible).
+  2. **Describe always** — a vision model captions every image so photos/diagrams
+     become retrievable, at the cost of per-image tokens, non-determinism (the
+     caption varies run-to-run → new chunk id → re-embed), and hallucination risk.
+  3. **Hybrid** — run cheap local OCR first, fall back to vision-describe only
+     when OCR returns below-threshold text. Text-heavy screenshots stay
+     local/free/deterministic; only genuinely non-textual images pay the vision
+     cost. Best cost/blast-radius trade if description is wanted at all.
+
+  **Locality caveat (interacts with O1).** "Describe" is *not* inherently
+  cloud-only, but unlike OCR there is **no free/zero-dependency local option**:
+  Apple Vision does OCR, not captioning. Local description means either a running
+  Ollama/llama.cpp serving a multi-GB VLM (moondream, llava, qwen2.5-vl) pointed
+  at via the existing OpenAI-compatible endpoint, or an in-process captioner
+  (BLIP-2/moondream) that reintroduces the `torch` weight above — and both
+  hallucinate more than a frontier cloud model. Since O1 is now **local-only**,
+  the cheap high-quality cloud-describe path is ruled out; describe would require
+  taking on that local-VLM dependency + hardware, so the pragmatic v1 answer is
+  **do nothing** (option 1), deferring hybrid/describe until a local VLM is worth
+  the weight.
 - **O4 — PDFs.** In scope at all? If so, both text PDFs (extract) and scanned
   PDFs (render → OCR), or only one?
 - **O5 — Chunk placement.** Attach OCR chunks to the **note** (context, model A)
   or treat each **image as its own document** (clean citation, model B)?
 - **O6 — Loose images.** Index only images embedded in notes, or also
   unreferenced image files sitting in the vault?
+  - hsould be only referenced images
 - **O7 — Citation UX.** Is `note.md:120 (image: image-66.png)` enough, given an
   image can't be opened to a line? Should the citation carry the image path so a
   future viewer could open it?
+  - implement the easiest
 - **O8 — Re-embed budget.** The first OCR pass adds embeddings for every image's
   text. Acceptable one-time cost, or should OCR be gated to a subset (e.g. a
   folder, or a size threshold) first?
+  - acceptable
 
 ## Recommendation
 

@@ -1203,8 +1203,10 @@ searchable without anyone setting the flags. The Apple Vision OCR engine is
 already in the venv; the wrapper additionally installs poppler (for PDF text) and
 tesseract (the OCR fallback) via Homebrew if they are missing. This is
 best-effort — a brew failure never blocks the index, and if poppler still is not
-found the run proceeds with OCR only rather than aborting. Export `RAG_OCR=0` (or
-`RAG_OCR_PDF=0`) into the job's environment to opt back out.
+found the run proceeds with OCR only rather than aborting. The toggles honor
+`.env` with the same precedence as every other setting (an exported value wins,
+then `.env`, then the default), so setting `RAG_OCR=0` (or `RAG_OCR_PDF=0`) in
+`.env` opts the scheduled run back out.
 
 ## Verification
 

@@ -1,7 +1,19 @@
+# Database (contains private vault content — never commit)
 vault-rag.sqlite3
 *.sqlite3
-__pycache__/
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Secrets
 .env
 .env.*
 !.env.example
+
+# Python
+__pycache__/
 .venv/
+.ruff_cache/
+
+# macOS
+.DS_Store

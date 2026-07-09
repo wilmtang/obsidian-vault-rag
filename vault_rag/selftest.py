@@ -323,6 +323,37 @@ def selftest():
         assert cite in sources_markdown([img_match])
         assert cite in format_context([img_match])
         assert cite in format_mcp_matches([img_match])
+        # PDF-4: pdf-page citations. image_path's #page=N anchor renders as
+        # `(pdf: file.pdf p.N)` on every surface, with the heading (which would
+        # just repeat it) suppressed like the image branch.
+        pdf_match = {
+            "path": "Reading.md",
+            "heading": "manual.pdf p.12",
+            "start_line": 3,
+            "end_line": 3,
+            "image_path": "Attachments/manual.pdf#page=12",
+            "text": "torque the banjo bolt to 437 in-lb",
+            "score": 0.8,
+            "source": "keyword",
+        }
+        pdf_cite = "Reading.md:3 (pdf: manual.pdf p.12)"
+        assert format_citation(pdf_match) == pdf_cite
+        assert pdf_cite in format_search_results([pdf_match])
+        assert " - manual.pdf p.12" not in format_search_results([pdf_match])
+        assert pdf_cite in sources_markdown([pdf_match])
+        assert pdf_cite in format_context([pdf_match])
+        assert pdf_cite in format_mcp_matches([pdf_match])
+        pdf_qid = log_query(
+            con,
+            "banjo torque?",
+            1,
+            1,
+            "keyword",
+            [{**pdf_match, "id": "pdf1", "distance": 0.3}],
+            "437 in-lb.",
+            0.01,
+        )
+        assert pdf_cite in format_query_detail(*query_detail(db, pdf_qid))
         # It round-trips through the query log into `logs --id N`.
         img_qid = log_query(
             con,

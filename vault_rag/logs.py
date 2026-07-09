@@ -21,11 +21,16 @@ def _fmt_num(value, spec: str) -> str:
 
 def format_citation(match: dict) -> str:
     """Source location for one match: a ``path:start-end`` line range for a normal
-    Markdown chunk, or ``note.md:line (image: file.png)`` for a chunk whose text
-    came from OCR of an embedded image (its line is the embed's line in the note)."""
+    Markdown chunk, ``note.md:line (image: file.png)`` for OCR of an embedded
+    image, or ``note.md:line (pdf: file.pdf p.N)`` for a PDF page — its
+    ``image_path`` carries the page as an Obsidian-style ``#page=N`` anchor. The
+    line is always the reference's line in the note."""
     image = match.get("image_path")
     if image:
-        return f"{match['path']}:{match['start_line']} (image: {Path(image).name})"
+        name, _, anchor = Path(image).name.partition("#")
+        if anchor.startswith("page="):
+            return f"{match['path']}:{match['start_line']} (pdf: {name} p.{anchor[5:]})"
+        return f"{match['path']}:{match['start_line']} (image: {name})"
     return f"{match['path']}:{match['start_line']}-{match['end_line']}"
 
 

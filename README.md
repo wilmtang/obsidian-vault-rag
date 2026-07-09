@@ -291,11 +291,11 @@ metadata to cite where it came from:
 
 ```text
 path:       coding-problems.md
-heading:    1008. Construct Binary Search Tree from Preorder Traversal
-start_line: 1234
-end_line:   1288
+heading:    Binary Search
+start_line: 42
+end_line:   96
 text:       ...
-folder:     Leetcode
+folder:     
 filename:   coding-problems.md
 tags:       ["algorithm", "binary-search"]
 modified_at: 1770000000
@@ -518,7 +518,7 @@ merged candidates -> local reranker -> final --limit chunks
 ```
 
 Filenames and headings are included in the document embedding input, so a
-question like "shell-recipes" can still find `Recipes/shell-recipes.md`.
+question like "shell recipes" can still find `Recipes/shell-recipes.md`.
 
 The top chunks are passed to the model. Default limit:
 
@@ -687,7 +687,7 @@ Use filters when you know the scope:
 
 ```bash
 python rag.py ask "how do I reload zsh config?" --folder "Tricks"
-python rag.py ask "binary search details" --path "Algorithm%"
+python rag.py ask "binary search details" --path "algorithm%"
 python rag.py ask "project ideas" --tag project
 python rag.py ask "what did I change recently?" --since 30d
 ```
@@ -695,7 +695,7 @@ python rag.py ask "what did I change recently?" --since 30d
 `--path` uses SQL `LIKE`-style wildcards: `%` means any characters and `_` means
 one character. Matching is case-insensitive, like SQL `LIKE`, so `--path
 "algorithm%"` still matches `Algorithms.md`. `--folder` is an exact
-relative folder match, such as `Tricks`. `--tag` can be repeated and may be
+relative folder match, such as `Recipes`. `--tag` can be repeated and may be
 written with or without `#`; a chunk matches if it carries **any** of the
 requested tags (OR). `--since` keeps only chunks whose note was modified on or
 after a cutoff, written as a relative age (`30d`, `2w`, `12h`) or an ISO date
@@ -719,7 +719,7 @@ After retrieval, the script formats context like this:
 [1] Recipes/shell-recipes.md:1-20
 ...
 
-[2] coding-problems.md:1234-1288
+[2] coding-problems.md:42-96
 ...
 ```
 
@@ -817,11 +817,11 @@ python rag.py logs --id 42
 
 ## Retrieval Evals
 
-The repo has a retrieval regression set in `evals/questions.jsonl` — about two
-dozen real questions spanning every note in the vault:
+The repo has a retrieval regression set in `evals/fixtures/questions.jsonl` — about two
+dozen questions spanning representative notes in the vault:
 
 ```json
-{"question":"what are my notes about binary search implementation details?","expected_paths":["Algorithms.md"]}
+{"question":"how do I locate an element in a sorted list in logarithmic time?","expected_paths":["binary-search.md"]}
 ```
 
 Run it with:
@@ -1164,7 +1164,7 @@ Fresh end-to-end check:
 DB=/tmp/obsidian-vault-rag-e2e.sqlite3
 rm -f "$DB"
 python rag.py --db "$DB" index
-python rag.py --db "$DB" ask "what are my notes about shell-recipes?"
+python rag.py --db "$DB" ask "what are my notes about shell recipes?"
 python rag.py --db "$DB" ask "what are my notes about binary search?"
 rm -f "$DB"
 ```

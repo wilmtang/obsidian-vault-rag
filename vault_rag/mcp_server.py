@@ -26,8 +26,8 @@ MCP_INSTRUCTIONS = (
     "relevant note chunks with citations, then `get_note` to read more of a note "
     "around a hit."
 )
-# Cap get_note output so one call to a huge note (CodingProblems is ~79k lines)
-# cannot flood the agent's context.
+# Cap get_note output so one call to a huge note cannot flood the agent's
+# context.
 MCP_NOTE_CHAR_CAP = 20000
 
 

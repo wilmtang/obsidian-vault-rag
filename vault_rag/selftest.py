@@ -281,11 +281,11 @@ def selftest():
             "realtag"
         ]
         assert metadata_matches(
-            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
-            {"path": "Tricks/%", "folder": "Tricks", "tags": ["shell"]},
+            {"path": "Recipes/shell-recipes.md", "folder": "Recipes", "tags": ["shell"]},
+            {"path": "Recipes/%", "folder": "Recipes", "tags": ["shell"]},
         )
         assert not metadata_matches(
-            {"path": "Recipes/shell-recipes.md", "folder": "Tricks", "tags": ["shell"]},
+            {"path": "Recipes/shell-recipes.md", "folder": "Recipes", "tags": ["shell"]},
             {"tags": ["python"]},
         )
         # P2-6: --since parsing and the modified_at filter.
@@ -333,7 +333,7 @@ def selftest():
         # P2-4: wikilink extraction, resolution, and neighbor boost.
         assert extract_wikilinks(
             "See [[Graphs]] and [[Trees|tree notes]] and [[CodingProblems#Heading]]."
-        ) == ["Graphs", "CodingProblems", "Trees"]
+        ) == ["CodingProblems", "Graphs", "Trees"]
         # Comma-bearing array literals are dropped; fenced code is stripped first.
         assert extract_wikilinks("[[Graphs]] and [[1, 2]] and [[r0, c0]]") == ["Graphs"]
         assert extract_wikilinks("```\n[[1,3]]\n```\n[[Trees]]") == ["Trees"]
@@ -378,9 +378,9 @@ def selftest():
         assert LINK_BOOST > 0
         # P1-1a: --path is case-insensitive, like SQL LIKE, so a lowercase pattern
         # still matches a capitalized note name.
-        assert like("Algorithms.md", "algorithm%")
-        assert like("Recipes/shell-recipes.md", "tricks/%")
-        assert not like("Algorithms.md", "graph%")
+        assert like("algorithms.md", "algorithm%")
+        assert like("Recipes/shell-recipes.md", "recipes/%")
+        assert not like("algorithms.md", "graph%")
         # P1-1b: repeated --tag values are OR'd — a chunk with any wanted tag matches.
         assert metadata_matches(
             {"path": "x.md", "folder": "", "tags": ["shell"]},

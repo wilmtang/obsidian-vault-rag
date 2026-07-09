@@ -1060,7 +1060,31 @@ macOS only) and falls back to the **`tesseract`** binary (`brew install tesserac
 dependency cost is the reason OCR is opt-in rather than built in. The first run
 after enabling OCR is a one-time backfill that embeds every image's text. Non-text
 images (diagrams/photos with no readable text) yield nothing and are skipped;
-PDFs and image *description* are out of scope (see `OCR_PLAN.md`).
+image *description* is out of scope (see `OCR_PLAN.md`).
+
+### PDFs (optional, on top of OCR)
+
+A second opt-in that extends OCR to PDFs referenced in notes — embedded
+(`![[manual.pdf]]`) **or plainly linked** (`[[manual.pdf]]`,
+`[manual](manual.pdf)`), since linking is the common Obsidian idiom for PDFs.
+Loose PDFs nobody references are never indexed. Each PDF's embedded text is
+extracted per page; a page with little or no text (a scanned page) is rendered
+to an image and run through the OCR engine. Useful pages become ordinary chunks
+attached to the referencing note, and a hit cites the exact page:
+`note.md:42 (pdf: manual.pdf p.12)`.
+
+```bash
+RAG_OCR=1                  # required — PDF support rides on the OCR engine
+RAG_OCR_PDF=1              # opt in (off unless truthy)
+RAG_OCR_PDF_MAX_PAGES=100  # per-PDF page cap (skips the rest with a stderr note)
+```
+
+Requires poppler's `pdftotext`/`pdftoppm` binaries (`brew install poppler` / your
+package manager) — a missing binary fails fast with that hint. Everything is
+local and incremental: a PDF is reprocessed only when its bytes change (tracked
+in a `pdfs` table, per-page text cached), a note re-chunks when a PDF it
+references changes, and a broken or encrypted PDF is warned about and skipped
+rather than aborting the run.
 
 ## Python And sqlite-vec
 
@@ -1209,12 +1233,13 @@ Current deliberate limits:
 1. OCR is opt-in and off by default. Set `RAG_OCR=1` to make text inside
    embedded images (`png/jpg/jpeg/webp`) searchable; it uses a local engine
    (Apple Vision, else the `tesseract` binary — see `RAG_OCR_ENGINE`) so no image
-   leaves the machine, and only images embedded in notes are processed. PDFs and
-   describing non-text images (diagrams/photos) are still out of scope — see
-   `OCR_PLAN.md`.
+   leaves the machine, and only images embedded in notes are processed. PDFs are
+   a second opt-in on top (`RAG_OCR_PDF=1`, poppler required) covering referenced
+   PDFs only; describing non-text images (diagrams/photos) is still out of
+   scope — see `OCR_PLAN.md`.
 2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
-   `tags:`, outbound `[[wikilinks]]`, and image embeds (for OCR) are parsed;
-   backlinks (the reverse direction) are not.
+   `tags:`, outbound `[[wikilinks]]`, and image/PDF references (for OCR) are
+   parsed; backlinks (the reverse direction) are not.
 3. No watcher.
 4. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 

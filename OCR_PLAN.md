@@ -3,11 +3,12 @@
 
 # OCR Implementation Plan — vault-rag
 
-Status: **Phase 1 (MVP) shipped; Phases 2–3 not yet built.** OCR is now available
-behind `RAG_OCR=1` (off by default). This document is the design, the trade-offs,
-and the decisions — the resolved open questions (O1/O3/O5/O6/O7/O8) below record
-what Phase 1 chose. Phases 2 (second engine, non-text describe, loose images) and
-3 (PDFs) remain proposals.
+Status: **Phases 1 (MVP) and 3 (PDFs) shipped; Phase 2 not yet built.** OCR is
+available behind `RAG_OCR=1` (off by default), and referenced-PDF indexing behind
+`RAG_OCR_PDF=1` on top of it. This document is the design, the trade-offs, and
+the decisions — the resolved open questions (O1/O3/O4/O5/O6/O7/O8) below record
+what Phases 1 and 3 chose. Phase 2 (second engine, non-text describe, loose
+images) remains a proposal.
 
 Effort key: **S** < half a day · **M** ≈ 1–2 days · **L** > 2 days.
 
@@ -38,16 +39,20 @@ image  →  OCR engine  →  text  →  [existing chunk pipeline, unchanged]
 
 ## Scope
 
-**In scope (v1):**
+**In scope (shipped):**
 
 - Images *embedded* in notes via `![alt](path)` and Obsidian `![[image]]`.
 - Common raster formats: `.png`, `.jpg`, `.jpeg`, `.webp`.
 - Incremental OCR: only new/changed images are (re-)processed.
+- PDFs *referenced* in notes — embedded (`![[manual.pdf]]`) or plainly linked
+  (`[[manual.pdf]]`, `[x](manual.pdf)`) — behind `RAG_OCR_PDF=1`: per-page
+  embedded-text extraction (`pdftotext`), scanned pages rendered (`pdftoppm`)
+  and OCR'd through the same engine, cached by byte hash in a `pdfs` table,
+  cited as `note.md:42 (pdf: manual.pdf p.12)` (Phase 3, O4).
 
-**Out of scope (v1), revisit later:**
+**Out of scope, revisit later:**
 
-- Loose/unreferenced image files in the vault.
-- PDFs (text extraction + scanned-page OCR) — see Open Question O4.
+- Loose/unreferenced image or PDF files in the vault (O6).
 - Describing non-text images (diagrams, photos) — see O3.
 
 ---
@@ -151,8 +156,24 @@ Vision) when a cloud vision-LLM is ruled out by O1.
   relay). Lives in `vault_rag/ocr.py` plus `text.py`/`index.py`/`db.py` hooks.
 - **Phase 2 — quality & breadth (M):** second engine, non-text handling (O3),
   loose images (O6).
-- **Phase 3 — PDFs (M/L):** text-PDF extraction (pypdf/pdfplumber) + scanned-PDF
-  page-render → OCR (O4).
+- **Phase 3 — PDFs (M): _done._** `RAG_OCR_PDF=1` (a second opt-in on top of
+  `RAG_OCR=1`), covering *referenced* PDFs only — embeds and plain links both
+  count, since linking is the common Obsidian idiom for PDFs. Text-first:
+  one `pdftotext` call per PDF yields per-page embedded text; a page under
+  `SCANNED_PAGE_MIN_CHARS` is rendered by `pdftoppm` and fed to the existing
+  image OCR engine, keeping whichever result says more (mixed text/scanned PDFs
+  work per page). Poppler system binaries instead of a pypdf pip dependency,
+  mirroring the tesseract path (O2). Incremental via a `pdfs` table (byte hash +
+  cached per-page JSON text); a dirty PDF re-chunks its note. Pages become
+  chunks under the note (model A) with heading `file.pdf p.N`; the existing
+  `image_path` column carries an Obsidian-style `#page=N` anchor, so retrieval,
+  logs, and MCP needed zero schema changes and citations render as
+  `note.md:42 (pdf: manual.pdf p.12)`. `RAG_OCR_PDF_MAX_PAGES` (default 100)
+  caps runaway scanned books with a stderr note; broken/encrypted PDFs warn and
+  skip instead of aborting the run. Lives in `vault_rag/pdf.py` plus
+  `text.py`/`index.py`/`db.py`/`logs.py` hooks; selftest covers extraction,
+  the scanned-page fallback, incremental plumbing, and citations offline
+  (stub `pdf_fn`, no poppler).
 
 ## Verification
 
@@ -223,6 +244,10 @@ Vision) when a cloud vision-LLM is ruled out by O1.
   the weight.
 - **O4 — PDFs.** In scope at all? If so, both text PDFs (extract) and scanned
   PDFs (render → OCR), or only one?
+  - **Resolved (Phase 3): both, decided per page.** Embedded text is extracted
+    first; only pages with little/no text pay the render→OCR cost. Referenced
+    PDFs only (consistent with O6) — but unlike images, plain links count as
+    references, because PDFs are usually linked rather than embedded.
 - **O5 — Chunk placement.** Attach OCR chunks to the **note** (context, model A)
   or treat each **image as its own document** (clean citation, model B)?
 - **O6 — Loose images.** Index only images embedded in notes, or also

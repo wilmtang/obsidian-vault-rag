@@ -26,6 +26,13 @@ from vault_rag.text import (
     split_frontmatter,
 )
 from vault_rag.db import connect
+from vault_rag.ocr import (
+    ENGINES,
+    make_ocr_fn,
+    normalize_ocr_text,
+    ocr_enabled,
+    resolve_engine,
+)
 from vault_rag.relay import _truthy, is_retryable_error, sse_content, with_retries
 from vault_rag.retrieval import (
     LINK_BOOST,
@@ -362,6 +369,50 @@ def selftest():
         ]
         # A note with no embeds yields nothing; a bare link (no leading !) is not one.
         assert extract_image_refs("[not an embed](image.png)\nplain text") == []
+        # OCR-2: engine selection is pure and injectable. `auto` prefers Apple
+        # Vision on macOS, falls back to tesseract, and errors when neither exists;
+        # an explicit engine wins; an unknown engine name is rejected.
+        yes_module, no_module = (lambda _n: True), (lambda _n: False)
+        yes_bin, no_bin = (lambda _n: "/usr/bin/tesseract"), (lambda _n: None)
+        assert (
+            resolve_engine({}, "darwin", yes_module, no_bin) == "apple"
+        )  # Apple available -> Apple
+        assert (
+            resolve_engine({}, "darwin", no_module, yes_bin) == "tesseract"
+        )  # no Apple -> tesseract
+        assert (
+            resolve_engine({}, "linux", no_module, yes_bin) == "tesseract"
+        )  # non-macOS never picks Apple
+        assert (
+            resolve_engine({"RAG_OCR_ENGINE": "apple"}, "linux", no_module, no_bin) == "apple"
+        )  # explicit engine wins over availability
+        try:
+            resolve_engine({}, "linux", no_module, no_bin)
+            assert False, "expected SystemExit when no engine is available"
+        except SystemExit:
+            pass
+        try:
+            resolve_engine({"RAG_OCR_ENGINE": "bogus"}, "darwin", yes_module, yes_bin)
+            assert False, "expected SystemExit on unknown engine name"
+        except SystemExit:
+            pass
+        # RAG_OCR toggle: unset/0/false/off are off; 1/true/yes/on are on.
+        assert ocr_enabled({"RAG_OCR": "1"}) and ocr_enabled({"RAG_OCR": "true"})
+        assert ocr_enabled({"RAG_OCR": "yes"}) and ocr_enabled({"RAG_OCR": "on"})
+        assert not ocr_enabled({}) and not ocr_enabled({"RAG_OCR": "0"})
+        assert not ocr_enabled({"RAG_OCR": "off"}) and not ocr_enabled({"RAG_OCR": "  "})
+        # normalize_ocr_text trims edges and collapses blank-line runs; a blank
+        # image yields "" so the indexer skips it (O3: do nothing for non-text).
+        assert normalize_ocr_text("  \n\nfoo\n\n\nbar  \n\n") == "foo\n\nbar"
+        assert normalize_ocr_text("   \n\t\n") == ""
+        # make_ocr_fn binds a real engine name to a normalizing callable; swap in a
+        # stub engine so the plumbing is exercised without a native OCR backend.
+        ENGINES["stub"] = lambda path: f"  text of {path.name}\n\n\n"
+        try:
+            fn = make_ocr_fn("stub")
+            assert fn(Path("Attachments/x.png")) == "text of x.png"
+        finally:
+            del ENGINES["stub"]
         con.execute(
             """
             INSERT INTO chunks

@@ -34,6 +34,7 @@ from vault_rag.ocr import (
     ocr_enabled,
     resolve_engine,
 )
+from vault_rag.pdf import PdfError, pdf_enabled, pdf_max_pages, pdf_pages
 from vault_rag.relay import _truthy, is_retryable_error, sse_content, with_retries
 from vault_rag.retrieval import (
     LINK_BOOST,
@@ -485,6 +486,39 @@ def selftest():
             assert fn(Path("Attachments/x.png")) == "text of x.png"
         finally:
             del ENGINES["stub"]
+        # PDF-2: text-first page extraction with scanned-page OCR fallback, offline
+        # (injected extractors, no poppler). Page 1 has embedded text and is kept
+        # as-is; page 2 is scanned (no text -> render+OCR); page 3 is blank either
+        # way and is dropped.
+        assert pdf_enabled({"RAG_OCR_PDF": "1"}) and pdf_enabled({"RAG_OCR_PDF": "yes"})
+        assert not pdf_enabled({}) and not pdf_enabled({"RAG_OCR_PDF": "off"})
+        assert pdf_max_pages({}) == 100
+        assert pdf_max_pages({"RAG_OCR_PDF_MAX_PAGES": "5"}) == 5
+        rendered = []
+
+        def fake_render(_path, page, out_dir):
+            rendered.append(page)
+            return out_dir / f"page-{page}.png"
+
+        embedded_page = "This page has plenty of embedded text to keep as-is."
+        fake_texts = lambda _p: [embedded_page, "", "  \n "]
+        pdf_ocr = lambda p: "OCR of a scanned page with enough text" if "page-2" in p.name else ""
+        pages = pdf_pages(
+            Path("Attachments/manual.pdf"), pdf_ocr, page_texts=fake_texts, render_page=fake_render
+        )
+        assert pages == [(1, embedded_page), (2, "OCR of a scanned page with enough text")]
+        assert rendered == [2, 3]  # page 1 had text; only low-text pages hit OCR
+        # The page cap truncates with a stderr note instead of processing a book.
+        capped = pdf_pages(
+            Path("book.pdf"), pdf_ocr, max_pages=1,
+            page_texts=lambda _p: [embedded_page, embedded_page],
+        )
+        assert capped == [(1, embedded_page)]
+        # A broken/encrypted PDF is skipped (empty result), not fatal to the run.
+        def locked(_p):
+            raise PdfError("Incorrect password")
+
+        assert pdf_pages(Path("locked.pdf"), pdf_ocr, page_texts=locked) == []
         # OCR-3: incremental image OCR plumbing, end to end but offline (stub
         # engine, no relay). A mini-vault with a note embedding two images.
         ivault = root / "ivault"

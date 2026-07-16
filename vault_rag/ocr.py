@@ -6,7 +6,7 @@ Off by default. Set ``RAG_OCR=1`` to opt in. The engine is chosen by
 ``RAG_OCR_ENGINE`` (``auto`` | ``apple`` | ``tesseract``); ``auto`` prefers Apple
 Vision (best free local quality on macOS) and falls back to the ``tesseract``
 binary. Both engines are local — no image ever leaves the machine — which is the
-whole reason OCR is optional rather than built in (see OCR_PLAN, O1/O2). The
+whole reason OCR is optional rather than built in. The
 engine functions import their heavy/native dependency lazily so importing this
 module (and running the offline selftest) never needs ocrmac or tesseract.
 """
@@ -104,7 +104,7 @@ def resolve_engine(env=None, platform=None, has_module=None, has_binary=None) ->
 def normalize_ocr_text(text: str) -> str:
     """Trim OCR output to the text worth indexing: strip surrounding whitespace and
     collapse runs of blank lines. Returns ``""`` for a blank/non-text image so the
-    caller can skip creating a chunk for it (OCR_PLAN O3: do nothing)."""
+    caller can skip creating a chunk for it."""
     lines = [line.rstrip() for line in (text or "").splitlines()]
     out: list[str] = []
     for line in lines:

@@ -6,7 +6,7 @@ Off by default. Set ``RAG_OCR_PDF=1`` (with ``RAG_OCR=1``, the master OCR switch
 to opt in. Text PDFs are read with poppler's ``pdftotext``; pages with little or
 no embedded text — scanned pages — are rendered with ``pdftoppm`` and passed to
 the image OCR engine. Both tools are system binaries (``brew install poppler``),
-matching the tesseract path's binary-not-pip approach (OCR_PLAN O2). A broken or
+matching the tesseract path's binary-not-pip approach. A broken or
 encrypted PDF is warned about and skipped, not fatal: one bad attachment must not
 abort a vault-wide index run.
 """
@@ -100,8 +100,8 @@ def pdf_pages(
     """Extract one PDF's useful text as ``[(1-based page, text)]``. Each page keeps
     its embedded text when it has enough; a page below SCANNED_PAGE_MIN_CHARS is
     rendered and OCR'd, keeping whichever result says more. Pages that end up
-    empty are dropped (OCR_PLAN O3: do nothing for non-text). The extractors are
-    injectable so the selftest exercises this offline, poppler-free."""
+    empty are dropped (non-text input produces no searchable chunk). The
+    extractors are injectable so the selftest exercises this offline, poppler-free."""
     page_texts = pdf_page_texts if page_texts is None else page_texts
     render_page = render_pdf_page if render_page is None else render_page
     max_pages = pdf_max_pages() if max_pages is None else max_pages

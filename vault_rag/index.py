@@ -192,7 +192,7 @@ def sync_note_images(
     """(Re)build a note's image records and OCR chunks. OCR runs only for images
     whose bytes are new/changed: unchanged images reuse this note's cached text and
     a shared image is OCR'd once per run. Non-text images (empty OCR) are recorded
-    but produce no chunk (OCR_PLAN O3). Assumes the note's chunks were just cleared."""
+    but produce no chunk. Assumes the note's chunks were just cleared."""
     tags = encode_tags(sorted(set(fm_tags)))
     prior_ocr = {
         path: (h, text)

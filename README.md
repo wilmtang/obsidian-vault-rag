@@ -12,6 +12,27 @@ OpenAI-compatible endpoint you configure.
 Markdown notes  →  SQLite chunks + embeddings  →  hybrid retrieval  →  cited answer
 ```
 
+## Table Of Contents
+
+- [Features](#features)
+- [Quickstart](#quickstart)
+- [Commands](#commands)
+- [How It Works](#how-it-works)
+- [Retrieval Quality](#retrieval-quality)
+- [System Design](#system-design)
+- [Data Model](#data-model)
+- [Indexing And Chunking](#indexing)
+- [Retrieval And Reranking](#retrieval)
+- [Generation And Chat](#generation)
+- [Query Logs And Evals](#query-logging)
+- [MCP Server](#mcp-server)
+- [Configuration, OCR, And PDFs](#config-and-secrets)
+- [Scheduling](#scheduled-indexing)
+- [Verification](#verification)
+- [Audit Findings And Fix Plan](#audit-findings-and-fix-plan)
+- [Limitations And Debugging](#limitations)
+- [License](#license)
+
 ## Features
 
 - **Hybrid retrieval** — semantic (vector) *and* keyword (BM25) search, merged
@@ -76,14 +97,10 @@ works too.
 The filters `--path`, `--folder`, `--tag`, and `--since` apply to `ask`, `chat`,
 and `search` — see [Metadata Filters](#metadata-filters).
 
-## Under The Hood
+## How It Works
 
 This is intentionally small and inspectable: one Python package (`vault_rag/`),
-one SQLite database, no framework, and no separate vector service. The rest of
-this document is the design in depth — architecture, data model, and the
-trade-offs behind each retrieval decision.
-
-## What This Does
+one SQLite database, no framework, and no separate vector service.
 
 The two commands that carry the pipeline are `index` and `ask` (the full set is
 in [Commands](#commands) above).
@@ -178,7 +195,61 @@ responsibilities:
 2. Retrieval: choose the chunks that look relevant to the question.
 3. Generation: ask an LLM to synthesize an answer from those chunks.
 
-The code keeps those responsibilities simple:
+The runtime boundary is deliberately narrow: files and search indexes stay
+local; only embedding inputs and the final grounded prompt go to the configured
+OpenAI-compatible endpoints.
+
+```mermaid
+flowchart LR
+    subgraph sources["Vault sources"]
+        MD["Markdown notes"]
+        MEDIA["Referenced images and PDFs"]
+    end
+
+    subgraph ingestion["Ingestion: rag.py index"]
+        SCAN["Scan, hash, and invalidate"]
+        PARSE["Parse metadata and split chunks"]
+        OCR["Local OCR / PDF extraction"]
+        EMBED["Batch missing embeddings"]
+    end
+
+    subgraph storage["SQLite: state and query indexes"]
+        CHUNKS["chunks + JSON embeddings"]
+        FTS["FTS5 chunk_fts"]
+        VEC["sqlite-vec vec_chunks"]
+        META["files, links, images, pdfs"]
+        TRACE["queries + query_matches"]
+    end
+
+    subgraph query["Query: ask, chat, search, or MCP"]
+        Q["Question"]
+        QE["Query embedding"]
+        FUSION["Reciprocal-rank merge"]
+        RERANK["Deterministic reranker"]
+        CONTEXT["Top cited chunks"]
+        ANSWER["Grounded answer + sources"]
+    end
+
+    subgraph remote["Configured OpenAI-compatible endpoints"]
+        EMBED_API["Embeddings API"]
+        CHAT_API["Chat completions API"]
+    end
+
+    MD --> SCAN --> PARSE --> CHUNKS
+    MEDIA --> OCR --> PARSE
+    PARSE --> META
+    CHUNKS --> EMBED --> EMBED_API --> CHUNKS
+    CHUNKS --> FTS
+    CHUNKS --> VEC
+    Q --> QE --> EMBED_API --> VEC
+    Q --> FTS
+    VEC --> FUSION
+    FTS --> FUSION --> RERANK --> CONTEXT
+    META --> RERANK
+    CONTEXT --> CHAT_API --> ANSWER --> TRACE
+```
+
+The two main execution paths are:
 
 ```text
 rag.py index
@@ -209,9 +280,21 @@ Generation is the remote model call: it turns that evidence into prose. When an
 answer is bad, debug retrieval first. If the right chunk was not selected, prompt
 changes are the wrong fix.
 
+The interview-level design decisions are:
+
+| Decision | Why | Cost / failure mode |
+|---|---|---|
+| SQLite is the system of record | One inspectable, transactional artifact replaces a database plus vector service | Rebuilding FTS and vector projections is simple but not meant for millions of chunks |
+| File and attachment hashes drive invalidation | Clean runs avoid re-chunking and re-embedding unchanged content | Every derived-input toggle must participate in invalidation; see the audit plan below |
+| JSON embeddings are durable; `vec_chunks` is a projection | Stored vectors can rebuild sqlite-vec without paying the provider again | Configured dimensions must continue to match the virtual table |
+| Vector and BM25 candidates merge by reciprocal rank | Scores from unrelated retrieval systems never need direct calibration | Candidate-pool size bounds recall |
+| Reranking is deterministic and local | No second model call, latency, or nondeterministic ranking | Hand-tuned weights need eval coverage |
+| Generation sees only numbered chunks | Citations connect claims to evidence and make grounding failures visible | A model can still misuse good context; logs separate retrieval from generation failures |
+| Query traces and fixture evals are first-class | Bad answers can be reproduced and retrieval changes regression-tested | The synthetic fixture is a floor, not proof of quality on every vault |
+
 ## Data Model
 
-SQLite has five ordinary tables:
+SQLite has seven ordinary tables:
 
 ```sql
 CREATE TABLE files (
@@ -231,7 +314,8 @@ CREATE TABLE chunks (
   tags TEXT,
   modified_at INTEGER,
   embedding TEXT,
-  embedding_model TEXT
+  embedding_model TEXT,
+  image_path TEXT
 );
 
 CREATE TABLE queries (
@@ -259,12 +343,29 @@ CREATE TABLE query_matches (
   distance REAL,
   score REAL,
   source TEXT,
+  image_path TEXT,
   PRIMARY KEY (query_id, rank)
 );
 
 CREATE TABLE links (
   src_path TEXT NOT NULL,   -- note that contains the [[wikilink]]
   target TEXT NOT NULL      -- raw link target (a note name, alias/heading stripped)
+);
+
+CREATE TABLE images (
+  note_path TEXT NOT NULL,
+  path TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  ocr_text TEXT,
+  PRIMARY KEY (note_path, path)
+);
+
+CREATE TABLE pdfs (
+  note_path TEXT NOT NULL,
+  path TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  pages TEXT,
+  PRIMARY KEY (note_path, path)
 );
 ```
 
@@ -359,6 +460,11 @@ dropped) and stored as `(src_path, target)`. It is refreshed on every `index`
 run — the file text is already read for hashing, so this is free and a new
 `links` table backfills without re-embedding. It drives the neighbor boost in
 retrieval (see Reranking).
+
+`images` and `pdfs` are incremental extraction caches keyed by both referencing
+note and attachment path. Their byte hashes catch attachment changes even when
+the Markdown note itself is unchanged. OCR text and per-page PDF text are cached
+so a forced re-chunk does not rerun local extraction.
 
 ## Indexing
 
@@ -970,9 +1076,11 @@ a huge note cannot flood the agent's context.
 Retrieval is not purely local. Document embeddings are computed once at `index`
 time and cached, but hybrid and vector search must embed the *query* — a new
 string on every call — against the relay's `/embeddings` endpoint. So the server
-depends on `.env` relay config exactly like the CLI. The exception is
-`mode: "keyword"`, which is pure local FTS and needs no relay, at lower retrieval
-quality.
+depends on `.env` relay config exactly like the CLI. The architectural exception
+is `mode: "keyword"`: pure local FTS should need no relay, at lower retrieval
+quality. The current implementation still embeds before choosing that branch;
+this verified defect is tracked in
+[Audit Findings And Fix Plan](#audit-findings-and-fix-plan).
 
 ### Why status goes to stderr and tool errors do not crash the server
 
@@ -1062,9 +1170,10 @@ manager) for non-macOS or non-Apple use. Both are local, so no image leaves the
 machine — the runtime stays opt-in for manual runs (nothing is processed unless
 you ask), while the [scheduled index](#scheduled-indexing) turns it on
 automatically. The first run after enabling OCR is a one-time backfill that embeds
-every image's text. Non-text
-images (diagrams/photos with no readable text) yield nothing and are skipped;
-image *description* is out of scope (see `OCR_PLAN.md`).
+every image's text. Non-text images (diagrams/photos with no readable text) yield
+nothing and are skipped; image description stays out of scope because it needs a
+local vision model, substantially more dependencies, and accepts hallucinated
+descriptions as searchable evidence.
 
 ### PDFs (optional, on top of OCR)
 
@@ -1216,10 +1325,11 @@ Local self-check:
 python rag.py selftest
 ```
 
-Syntax check:
+Syntax and shell checks:
 
 ```bash
-python -m py_compile rag.py
+python -m compileall -q rag.py vault_rag
+bash -n scripts/daily-index.sh evals/run_fixture_eval.sh
 ```
 
 Fresh end-to-end check:
@@ -1243,6 +1353,34 @@ That tests:
 6. Vector retrieval.
 7. Chat answer generation.
 
+## Audit Findings And Fix Plan
+
+The 2026-07-10 repository audit ran the offline selftest, Python compilation,
+shell parsing, caller/dependency scans, and focused reproductions. The selftest
+passed; Ruff was not installed in the locked environment, so lint is not part of
+that result. Runtime fixes are deliberately separate from this documentation
+consolidation.
+
+| Priority | Verified defect | Root fix | Regression check |
+|---|---|---|---|
+| P0 | A missing or unavailable vault is interpreted as empty, so `index` deletes every stored note | Before opening or mutating the database, require `vault.is_dir()` and fail with the resolved path | Seed a temporary DB, index a nonexistent vault, assert the command fails and rows remain |
+| P0 | Disabling OCR or PDF leaves old derived chunks searchable | Treat disabled ingestion as desired empty attachment state and invalidate its cache/chunks on transitions | Index a note with stub OCR/PDF, disable both, reindex unchanged Markdown, assert derived rows are gone |
+| P1 | Keyword-only search calls the embeddings endpoint before selecting FTS | Move query embedding inside the vector/hybrid branches of `search_con` | Stub `embed_texts` to fail; keyword search must still return the FTS hit |
+| P1 | `split_long` estimates overlap lines with `OVERLAP // 80`, producing incorrect citations | Track the exact character slice and count its newlines when advancing `start_line` | Split known numbered lines and assert every reported range matches its source lines |
+| P1 | Invalid chunk config can stop `split_long` making progress and hang indexing | Validate `0 <= RAG_CHUNK_OVERLAP < RAG_CHUNK_CHARS` and positive batch, dimension, and candidate values at config load | Start a subprocess with equal overlap/size and assert a fast, actionable failure |
+| P2 | Relative configured paths vary with cwd despite the repo-root stability claim | Resolve relative `RAG_VAULT`, `RAG_DB`, and `RAG_EVALS` against `REPO_ROOT` in one shared helper | Load config from two working directories and assert identical absolute paths |
+| P2 | On non-macOS, `schedule --uninstall` prints installation instructions | Branch on `uninstall` before emitting manual cron guidance | Patch the platform in the offline selftest and assert removal guidance |
+
+Fix in that order. Each runtime change should be one shared guard or branch plus
+one regression check in `selftest`; run the fixture eval after retrieval or
+chunking changes. Do not combine fixes with reranker tuning or unrelated
+refactors, because that makes regressions harder to attribute.
+
+The complexity-only follow-up is smaller: delete production-dead
+`rank_by_embedding`/`cosine`, `eval_hit`, and `ocr_image`, plus the committed
+machine-specific launchd plist that duplicates `schedule.py`. That is optional
+cleanup, not a prerequisite for the correctness fixes.
+
 ## Limitations
 
 Current deliberate limits:
@@ -1255,18 +1393,15 @@ Current deliberate limits:
    so no image leaves the machine, and only images embedded in notes are processed.
    PDFs ride on the OCR engine (`RAG_OCR_PDF=1`, poppler required) and cover
    referenced PDFs only; describing non-text images (diagrams/photos) is still out
-   of scope — see `OCR_PLAN.md`.
+   of scope.
 2. Partial Obsidian parsing: inline `#tags` (fence-aware), YAML frontmatter
    `tags:`, outbound `[[wikilinks]]`, and image/PDF references (for OCR) are
    parsed; backlinks (the reverse direction) are not.
 3. No watcher.
 4. No approximate ANN tuning; sqlite-vec is enough for this local corpus.
 
-These are not hard problems. They are just not needed until the current version
-misses real questions.
-
-The next useful upgrade is probably a file watcher so edits reindex
-automatically, instead of re-running `index` by hand.
+These are not hard problems. They are deferred until the current version misses
+real questions; correctness work in the audit plan comes first.
 
 ## Debugging Bad Answers
 

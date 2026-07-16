@@ -219,11 +219,11 @@ def extract_wikilinks(text: str) -> list[str]:
 
 
 # Raster formats OCR can read; an embed with any other extension (e.g. .svg,
-# .gif) is not treated as an embeddable image for OCR (see OCR_PLAN scope).
+# .gif) is not treated as an embeddable image for OCR.
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 # PDF references get their own ingestion path: embedded-text extraction plus
-# scanned-page OCR (OCR_PLAN Phase 3).
+# scanned-page OCR.
 PDF_EXTS = (".pdf",)
 
 # Embed targets: ``![alt](target)`` (Markdown) or ``![[target]]`` (Obsidian).
@@ -297,7 +297,7 @@ def extract_pdf_refs(text: str) -> list[tuple[str, int]]:
     order. Unlike images, plain links count too (``[[manual.pdf]]``,
     ``[manual](manual.pdf)``): linking rather than embedding is the common Obsidian
     idiom for PDFs, and either form is a deliberate reference — only referenced
-    PDFs are ever indexed, never loose files (OCR_PLAN O4/O6). A ``#page=N``
+    PDFs are ever indexed, never loose files. A ``#page=N``
     anchor is stripped from the target."""
     return _extract_refs(text, (_MD_EMBED, _WIKI_EMBED, _MD_LINK, _WIKI_LINK), PDF_EXTS)
 
